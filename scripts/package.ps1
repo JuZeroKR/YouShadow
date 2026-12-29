@@ -69,6 +69,7 @@ Copy-Item $ytdlp "$stage\bin\yt-dlp.exe"
 Copy-Item "$ffdir\ffmpeg.exe" "$stage\bin\ffmpeg.exe"
 Copy-Item "$denodir\deno.exe" "$stage\bin\deno.exe"
 Copy-Item "LICENSE" "$stage\LICENSE.txt"
+Copy-Item "assets\cmudict.dict","assets\cmudict.LICENSE" $stage
 Copy-Item "README.md" "$stage\README.md"
 @"
 YouShadow v$version

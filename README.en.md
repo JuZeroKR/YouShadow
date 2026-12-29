@@ -20,6 +20,15 @@ Paste a link and it downloads the video with English subtitles, splits them into
 
 ![Japanese mode](docs/japanese.png)
 
+## English pronunciation guide
+
+Select an English sentence to see an approximate Korean reading, connected speech, silent letters and stress below the word buttons. Short readings also appear below the English subtitles. **P** toggles the guide. **H** hides it along with the transcript. Hidden quiz answers stay hidden.
+
+- Select [자세히] to compare individual words with their connected forms. For example, *could you* can sound like ‘쿠쥬’. The l in *could* is silent. Press **F**, select [could + you 듣기] to hear the original pair and press **R** to return to the current step.
+- A stress value of 2 / 3 marks the second of three syllables. [원음 강세 추정] estimates emphasis from relative audio levels and word durations. [추천 강세] suggests a practice target when the audio evidence is insufficient.
+- The app uses the bundled US English dictionary, pronunciation rules and available timing and pause information. Korean readings are approximations. They may miss individual sounds, different accents and some silent letters or links. An asterisk marks spelling-based guesses in the detail view.
+- The guide runs locally without an API key or a separate dictionary download. It works with captions alone when recognition is unavailable.
+
 ## Practising fast English dialogue
 
 1. Select an English line and press **F**. By default, you hear short phrases at **0.70×**. Repeat each phrase as the yellow bar counts down. Finish by repeating the full sentence at **0.85×** and **normal speed**.
@@ -178,6 +187,7 @@ When run from the repo root (dev mode) it uses `data/` and `models/`; otherwise 
 | Space | play / pause; while recording, stop the recording |
 | Ctrl+F | search visible captions and use Enter to play the first match |
 | F | start or exit English pronunciation practice, from slow phrases to the full sentence at normal speed |
+| P | toggle the English pronunciation guide or Japanese readings |
 | G | adjust timing and correct English captions. Space previews when the text field is inactive |
 | ← / → | previous / next sentence |
 | R | replay current sentence |
@@ -224,6 +234,7 @@ src/
   local.cpp       local video registration (ID, subtitle lookup, embedded-track extraction, audio extraction)
   stt.cpp         whisper.cpp wrapper (word timestamps / text)
   drill.cpp       phrase boundaries, word timings, connected speech tips and speed progression for English drills
+  pronunciation.cpp  English sounds, Korean readings, linking, silent letters and stress
   scoring.cpp     edit-distance alignment of original vs recognized text, accuracy
   prosody.cpp     intonation · rhythm · stress: F0 extraction, semitone normalization, DTW alignment, per-word duration/loudness comparison
   audio.cpp       miniaudio record/playback, waveform peaks, resampling
@@ -262,6 +273,8 @@ The design and code of this project were written in conversation with Anthropic'
 - Phoneme-level pronunciation feedback (the sounds themselves: r/l, th)
 
 ## Dictionary data sources
+
+The pronunciation guide uses the US English entries and stress markings in [CMUdict](https://github.com/cmusphinx/cmudict/tree/74790861f652b15e4ac49015a90074ad62a27690). The original data and its [license](assets/cmudict.LICENSE) ship with the app.
 
 The offline dictionary pack for Japanese mode (GitHub release `ja-dict-v1`) is converted from the following data. Full licence texts are included in the pack.
 

@@ -40,6 +40,7 @@ rm -rf "$app"
 mkdir -p "$contents/MacOS/bin" "$contents/Resources" "$contents/Frameworks"
 
 cp build/youshadow-gui "$contents/MacOS/YouShadow"
+cp assets/cmudict.dict assets/cmudict.LICENSE "$contents/Resources/"
 
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

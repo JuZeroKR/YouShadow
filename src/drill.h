@@ -13,6 +13,8 @@ struct Part {
 
 struct Plan {
     std::vector<Word> words;
+    // 원음에서 실제로 대응한 구간만 보존한다. 보간한 단어의 text 는 비워 둔다.
+    std::vector<Word> observed;
     std::vector<Part> parts;
     Part whole;
     int matched = 0;

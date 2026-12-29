@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(YouShadow VERSION 0.9.0 LANGUAGES C CXX)
+project(YouShadow VERSION 0.10.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -69,6 +69,7 @@ add_library(ys_core STATIC
     src/stt.cpp
     src/scoring.cpp
     src/drill.cpp
+    src/pronunciation.cpp
     src/http.cpp
     src/secret.cpp
     src/llm.cpp
@@ -142,6 +143,9 @@ target_link_libraries(practice_test PRIVATE ys_core)
 enable_testing()
 add_test(NAME practice COMMAND practice_test)
 add_test(NAME prosody COMMAND prosody_test)
+add_executable(pronunciation_test src/pronunciation_test.cpp)
+target_link_libraries(pronunciation_test PRIVATE ys_core)
+add_test(NAME pronunciation COMMAND pronunciation_test)
 
 # 일본어 오프라인 사전 팩 빌드 도구 (개발용, 배포본에는 들어가지 않는다)
 add_executable(ja_dict_build tools/ja_dict_build.cpp)
@@ -191,3 +195,13 @@ else()
         "-framework OpenGL"
     )
 endif()
+
+# 개발 빌드와 테스트에서도 실행 파일 옆에 같은 사전과 라이선스를 둔다.
+add_custom_target(ys_pronunciation_data
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:youshadow-gui>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/cmudict.dict"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/cmudict.LICENSE" "$<TARGET_FILE_DIR:youshadow-gui>"
+    VERBATIM)
+add_dependencies(youshadow-gui ys_pronunciation_data)
+add_dependencies(pronunciation_test ys_pronunciation_data)

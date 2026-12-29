@@ -109,6 +109,7 @@ Plan make(const std::string& text, int start, int end, const std::vector<Word>& 
     }
     const int n = (int)plan.words.size();
     if (!n) return plan;
+    plan.observed.resize(n);
 
     // 채점에서 뺀 추임새나 효과음 때문에 다음 단어의 번호가 밀리지 않도록 원문으로 다시 매핑한다.
     std::vector<int> match(n,-1), pause(n+1), edge(n+1,-1);
@@ -128,6 +129,7 @@ Plan make(const std::string& text, int start, int end, const std::vector<Word>& 
             const auto& w = spoken[j];
             if (w.endMs <= w.startMs || w.endMs <= last || w.startMs >= end) continue;
             match[i] = j;
+            plan.observed[i] = {w.text, std::max(start,w.startMs), std::min(end,w.endMs)};
             last = w.endMs;
             ++plan.matched;
         }

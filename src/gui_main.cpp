@@ -37,6 +37,7 @@
 #include "audio.h"
 #include "db.h"
 #include "drill.h"
+#include "pronunciation.h"
 #include "endict.h"
 #include "jadict.h"
 #include "llm.h"
@@ -582,8 +583,16 @@ struct App {
     enum class DrillPhase { Prepare, Listen, Reply, Paused, Done };
     DrillPhase drillPhase = DrillPhase::Prepare;
     drill::Plan lesson;
+    bool showGuide=true;
+    struct GuideCache {
+        int idx=-1,step=-1,matches=-1;
+        bool wide=false;
+        std::string text;
+        pronunciation::Guide guide;
+    } guideCache;
     static constexpr float drillRates[] = {0.55f, 0.70f, 0.85f, 1.f};
     int drillRate = 1, drillStep = 0, drillSeg = -1, soloWord = -1, drillEnd = 0, drillWaitMs = 0;
+    bool linkedPair = false;
     Clock::time_point drillUntil;
     bool shortParts = false, relaxedDrill = false, drillLoop = false;
     bool stopAtEnd = true;
@@ -1055,6 +1064,7 @@ struct App {
         relaxedDrill = db.getSetting("drill.relax","0") == "1";
         uiLang = langFromCode(db.getSetting("ui.lang", "en"));
         showPron = db.getSetting("ja.showPron", "1") == "1";
+        showGuide = db.getSetting("en.showGuide","1")=="1";
         showKo = db.getSetting("sub.showKo", "1") == "1";
         showText = db.getSetting("sub.showText", "1") == "1";
         alignWave = db.getSetting("wave.align", "1") == "1";
@@ -1264,6 +1274,7 @@ struct App {
                 } else {
                     db.setSegWords(video.id, scoreJob.segIdx, scoreJob.origWordsJsonOut);
                     origWordsMissing.erase(scoreJob.segIdx);
+                    if (guideCache.idx==scoreJob.segIdx && mode!=Mode::Drill) guideCache.idx=-1;
                     origWordsCache.erase(scoreJob.segIdx);
                 }
             }
@@ -1370,19 +1381,20 @@ struct App {
                !recording() && !loader.busy && !quizHidden() && !session.active && editingSeg < 0;
     }
 
-    void listenDrill(int step, int word = -1) {
+    void listenDrill(int step, int word = -1, bool pair = false) {
         if (mode != Mode::Drill || !lesson.steps()) return;
         tts.stop();
         drillStep = std::clamp(step, 0, lesson.steps()-1);
         const auto& part = lesson.part(drillStep);
         soloWord = word >= part.first && word < part.last ? word : -1;
+        linkedPair = pair && soloWord >= 0 && soloWord+1 < part.last;
         int from = part.startMs;
         drillEnd = part.endMs;
         if (soloWord >= 0) {
             // 약하게 붙는 자음과 단어 앞뒤의 연결까지 조금 남겨 둔다.
             const auto& w = lesson.words[soloWord];
             from = std::max(from, w.startMs-75);
-            drillEnd = std::min(drillEnd, w.endMs+85);
+            drillEnd = std::min(drillEnd, lesson.words[soloWord+(linkedPair?1:0)].endMs+85);
         }
         drillPhase = DrillPhase::Listen;
         mpv.setSpeed(soloWord >= 0 ? lesson.slow : lesson.rate(drillStep));
@@ -1397,7 +1409,8 @@ struct App {
         const int from = playStartMs(current);
         const int end = mpv.duration() > 0 ? std::min(sp.endMs, (int)(1000 * mpv.duration())) : sp.endMs;
         static const std::vector<Word> none;
-        lesson = drill::make(seg(current).text, from, end, ow ? ow->words : none, video.peaks, kPeakBinMs, shortParts);
+        guideCache.idx=-1;
+        lesson = drill::make(guideText(), from, end, ow ? ow->words : none, video.peaks, kPeakBinMs, shortParts);
         if (!lesson.steps()) {
             stopAll();
             message = "이 구간에는 연습할 대사가 없습니다. G로 문장을 확인하세요.";
@@ -1848,6 +1861,7 @@ struct App {
                     finished = true;
                     if (!origWordsJob.jsonOut.empty() && loaded && origWordsJob.videoId == video.id && valid(origWordsJob.segIdx)) {
                         db.setSegWords(video.id, origWordsJob.segIdx, origWordsJob.jsonOut);
+                        if (guideCache.idx==origWordsJob.segIdx && mode!=Mode::Drill) guideCache.idx=-1;
                         origWordsCache.erase(origWordsJob.segIdx);
                         origWordsMissing.erase(origWordsJob.segIdx);
                     }
@@ -1992,6 +2006,7 @@ struct App {
     void onLoaded(LoadedVideo&& v) {
         stopAll();
         const int anchorMs = valid(current) && v.id == video.id + kSplitSuffix ? seg(current).startMs : -1;
+        guideCache.idx=-1;
         video = std::move(v);
         editingSeg = -1;
         manualSpans = db.practiceSpans(video.id);
@@ -2083,7 +2098,7 @@ struct App {
         loader.stt = &sttFor(lang);
         // 영어 사전이 준비돼 있으면 붙은 단어를 떼는 데 쓴다 (사전은 시작할 때 한 번 로드되고 그 뒤로는 읽기만 한다)
         if (enReady) loader.isWord = [this](const std::string& w) { return enDict.isKnownWord(w); };
-        else loader.isWord = nullptr;
+        else loader.isWord = pronunciation::isWord;
         loader.mayResplit = !db.hasRecords(id);
         loader.start(id, lang);
     }
@@ -2318,6 +2333,12 @@ struct App {
             // 일본어: 자막 아래에 한국어 발음을 한 줄 더 (읽지 못하는 한자가 있어도 따라 말할 수 있게)
             std::string pron;
             if (video.lang == Lang::Ja && showPron && showText) pron = readingFor(current).pronunciation;
+            if (const auto* guide=currentGuide()) {
+                // 긴 문장은 아래 패널에서 줄바꿈하고 영상은 가리지 않는다.
+                const float size=ImGui::GetFontSize()*1.05f;
+                if (font->CalcTextSizeA(size,FLT_MAX,wrap,guide->reading.c_str()).y <= size*1.1f)
+                    pron=guide->reading;
+            }
             // 한국어 자막은 그 아래 한 줄 더
             // 한국어 자막은 현재 구절만 번역한 것처럼 보이지 않게 구분한다.
             const auto& translation = koFor(current);
@@ -3012,6 +3033,145 @@ struct App {
         });
     }
 
+    // 예전 기록이 있는 영상에서는 붙은 자막을 발음 안내에만 띄어 쓴다. 직접 고친 자막은 그대로 쓴다.
+    std::string guideText() const {
+        const auto& text=seg(current).text;
+        return editedSegments.count(current) ? text : subtitle::splitGlued(text,pronunciation::isWord);
+    }
+
+    void toggleGuide() {
+        showGuide=!showGuide;
+        db.setSetting("en.showGuide",showGuide?"1":"0");
+    }
+
+    void guideSwitch() {
+        bool enabled=showGuide;
+        if (ImGui::Checkbox("발음 가이드 P",&enabled)) toggleGuide();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("한글 발음과 연음·묵음·강세를 표시합니다. 원문을 숨기면 가이드도 숨겨집니다.");
+    }
+
+    // 재생 프레임마다 문장을 재분석하지 않는다. F에서는 듣고 있는 구절의 경계를 그대로 사용한다.
+    const pronunciation::Guide* currentGuide() {
+        if (!showGuide || video.lang!=Lang::En || !valid(current) || textHidden()) return nullptr;
+        if (mode==Mode::Drill && !lesson.steps()) return nullptr;
+        int step=mode==Mode::Drill ? drillStep : -1;
+        const auto* ow=step<0 ? origAbs(current) : nullptr;
+        const auto& s=seg(current);
+        const int matches=ow ? (int)ow->words.size() : -1;
+        const bool wide=ow && ow->wide;
+        if (guideCache.idx!=current || guideCache.step!=step || guideCache.text!=s.text ||
+            guideCache.matches!=matches || guideCache.wide!=wide) {
+            guideCache={current,step,matches,wide,s.text,{}};
+            if (step>=0) {
+                guideCache.guide=pronunciation::make(lesson,lesson.part(step),video.peaks,kPeakBinMs);
+            } else {
+                const auto span=spanOf(current);
+                static const std::vector<Word> none;
+                const auto plan=drill::make(guideText(),span.startMs,span.endMs,ow?ow->words:none,video.peaks,kPeakBinMs);
+                guideCache.guide=pronunciation::make(plan,plan.whole,video.peaks,kPeakBinMs);
+            }
+        }
+        return guideCache.guide.reading.empty()?nullptr:&guideCache.guide;
+    }
+
+    void drawGuide(const pronunciation::Guide& g) {
+        const ImVec4 gold(1.f,0.83f,0.46f,1), mint(0.40f,0.91f,0.80f,1), blue(0.59f,0.79f,1.f,1);
+        if (ImGui::SmallButton("자세히##pronunciation")) {
+            if (mode==Mode::Drill && (drillPhase==DrillPhase::Listen || drillPhase==DrillPhase::Reply)) pauseDrill();
+            ImGui::OpenPopup("pronunciationDetail");
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("한글 추정");
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Text,gold);
+        ImGui::PushFont(nullptr,19*uiScale);
+        ImGui::TextWrapped("%s",g.reading.c_str());
+        ImGui::PopFont();
+        ImGui::PopStyleColor();
+
+        auto summary=[&](const char* title,const std::string& value,ImVec4 color,bool first=false) {
+            std::string v=value.empty()?"없음":value;
+            if (v.size()>50) {
+                auto at=v.find("  ·  ");
+                if (at!=std::string::npos) v=v.substr(0,at)+" 외";
+            }
+            float width=ImGui::CalcTextSize(title).x+ImGui::CalcTextSize(v.c_str()).x+16*uiScale;
+            if (!first) nextControl(width/uiScale);
+            ImGui::TextColored(color,"%s",title);
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s",v.c_str());
+            if (ImGui::IsItemHovered() && !value.empty()) ImGui::SetTooltip("%s",value.c_str());
+        };
+        const bool canListen=mode==Mode::Drill && !g.links.empty();
+        auto playPair=[&](int i){listenDrill(drillStep,lesson.part(drillStep).first+i,true);};
+        if (canListen) {
+            ImGui::TextColored(mint,"연음");
+            for (int i=0;i+1<(int)g.words.size();++i) {
+                if (g.words[i].link.empty()) continue;
+                const auto label=g.words[i].word+" + "+g.words[i+1].word+" 듣기";
+                nextControl(ImGui::CalcTextSize(label.c_str()).x/uiScale+20);
+                ImGui::PushID(i);
+                if (ImGui::SmallButton((label+"###linkedAudio").c_str())) playPair(i);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",g.words[i].link.c_str());
+                ImGui::PopID();
+            }
+        } else summary("연음",g.links,mint,true);
+        summary("묵음",g.silent,blue);
+        summary(g.measured?"원음 강세 추정":"추천 강세",g.emphasis,gold);
+
+        const ImVec2 screen=ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(screen.x*0.88f,650*uiScale),0),
+                                           ImVec2(std::min(screen.x*0.92f,820*uiScale),screen.y*0.85f));
+        if (ImGui::BeginPopup("pronunciationDetail")) {
+            ImGui::TextColored(mint,"단어별 발음 가이드");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("닫기  Esc") || ImGui::IsKeyPressed(ImGuiKey_Escape,false)) ImGui::CloseCurrentPopup();
+            ImGui::PushStyleColor(ImGuiCol_Text,gold);
+            ImGui::TextWrapped("%s",g.reading.c_str());
+            ImGui::PopStyleColor();
+            ImGui::TextWrapped("%s",g.measured ?
+                "원음에서 단어별 크기와 길이로 강조를 추정했습니다. 노란 단어에 힘을 실어 보세요." :
+                "원음의 강세를 판단하기 어려워 연습할 단어를 노란색으로 추천합니다.");
+            ImGui::TextWrapped("%s",g.timed ?
+                "영어 발음 사전과 인식된 구간의 길이·쉼을 바탕으로 한글 소리를 추정합니다." :
+                "원음 단어 위치가 없어 자막과 영어 발음 규칙을 사용합니다.");
+            ImGui::TextWrapped("한글은 미국식 발음을 따라 읽기 위한 근사치입니다. / 표시는 잠깐 쉬는 곳입니다.");
+            if (g.estimated) ImGui::TextColored(blue,"* 사전에 없는 단어는 철자로 추정했습니다.");
+            if (ImGui::BeginTable("phonemes",5,ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerV)) {
+                ImGui::TableSetupColumn("단어",ImGuiTableColumnFlags_WidthStretch,1.1f);
+                ImGui::TableSetupColumn("따로",ImGuiTableColumnFlags_WidthStretch,1);
+                ImGui::TableSetupColumn("이어서",ImGuiTableColumnFlags_WidthStretch,1);
+                ImGui::TableSetupColumn("강세 음절",ImGuiTableColumnFlags_WidthStretch,0.85f);
+                ImGui::TableSetupColumn("연음 · 묵음",ImGuiTableColumnFlags_WidthStretch,2.15f);
+                ImGui::TableHeadersRow();
+                for (int i=0;i<(int)g.words.size();++i) {
+                    const auto& w=g.words[i];
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (i==g.focus) ImGui::PushStyleColor(ImGuiCol_Text,gold);
+                    ImGui::TextWrapped("%s%s",w.word.c_str(),w.estimated?" *":"");
+                    if (i==g.focus) ImGui::PopStyleColor();
+                    ImGui::TableNextColumn(); ImGui::TextWrapped("%s",w.alone.c_str());
+                    ImGui::TableNextColumn();
+                    if (w.alone!=w.connected) ImGui::PushStyleColor(ImGuiCol_Text,mint);
+                    ImGui::TextWrapped("%s",w.connected.c_str());
+                    if (w.alone!=w.connected) ImGui::PopStyleColor();
+                    ImGui::TableNextColumn();
+                    if (w.syllables>1 && w.syllable) ImGui::Text("%d / %d",w.syllable,w.syllables);
+                    else ImGui::TextDisabled("%s",w.syllables==1?"단음절":"-");
+                    ImGui::TableNextColumn();
+                    if (!w.link.empty()) ImGui::TextWrapped("%s",w.link.c_str());
+                    if (!w.silent.empty()) ImGui::TextWrapped("묵음  %s",w.silent.c_str());
+                    if (w.link.empty() && w.silent.empty()) ImGui::TextDisabled("-");
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndPopup();
+        }
+    }
+
+
     void drawWordRow() {
         if (quizHidden()) { ImGui::TextDisabled("단어: 문장 학습 문제 진행 중이라 단어를 숨깁니다"); return; }
         if (!valid(current)) { ImGui::TextDisabled("단어: 문장을 선택하면 단어를 클릭해 발음과 뜻을 보고, 드래그해서 복사할 수 있습니다"); return; }
@@ -3029,6 +3189,10 @@ struct App {
         ImGui::SameLine();
         if (ImGui::SmallButton("문장 복사")) copyText(sentence);
         ImGui::SameLine();
+        if (video.lang == Lang::En) {
+            guideSwitch();
+            ImGui::SameLine();
+        }
         if (video.lang == Lang::Ja) {
             // 직접 읽는 연습을 할 수 있게 읽기 · 발음을 통째로 숨길 수 있다 (단어 아래 발음, 읽기/발음 줄, 자막 아래 발음, 문장 목록)
             if (ImGui::Checkbox("읽기·발음 표시 (P)", &showPron)) db.setSetting("ja.showPron", showPron ? "1" : "0");
@@ -3169,6 +3333,8 @@ struct App {
             if (ja && rd && clicked < (int)rd->tokens.size()) { wordHintReading = rd->tokens[clicked].reading; wordHintKorean = rd->tokens[clicked].korean; }
             openWord(words[clicked], sentence, ImVec2(rects[clicked].first.x, rects[clicked].second.y + 4 * uiScale));
         }
+
+        if (const auto* guide=currentGuide()) drawGuide(*guide);
 
         // 일본어: 문장 전체 읽기와 한국어 발음 (읽기 연습 중에는 숨긴다)
         if (ja && rd && showPron) {
@@ -3663,6 +3829,7 @@ struct App {
         dictChecked = false;
         if (quizSeg == current) endQuiz();
         reviewDirty = true;
+        guideCache.idx=-1;
         origWordsCache.erase(current);
         manualWords.erase(current);
         if (scoreSeg == current) {
@@ -3795,7 +3962,9 @@ struct App {
         ImGui::TextColored(mint, "발음 연습");
         nextControl(116);
         if (ImGui::Button("나가기  Esc")) { stopAll(); ImGui::EndChild(); return; }
-        nextControl(126);
+        nextControl(138);
+        guideSwitch();
+        nextControl(79);
         bool visible = showText;
         if (ImGui::Checkbox("원문 H", &visible)) setShowText(visible);
         if (!video.ko.empty()) {
@@ -3824,7 +3993,8 @@ struct App {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("인식된 단어 위치와 파형을 이용합니다. 구절이 어긋나면 G로 문장을 조정하세요.");
         ImGui::Separator();
         ImGui::TextColored(replying ? gold : mint, "%s", done ? "연습 완료" : paused ? "쉬는 중" :
-                           replying ? "직접 말해 보세요" : soloWord >= 0 ? "한 단어 듣기" : "배우의 대사를 들어 보세요");
+                           replying ? "직접 말해 보세요" : linkedPair ? "연음 듣기" :
+                           soloWord >= 0 ? "한 단어 듣기" : "배우의 대사를 들어 보세요");
         if (replying) { ImGui::SameLine(); ImGui::TextColored(gold,"%.1f초",left/1000.f); }
         nextControl(228);
         ImGui::TextDisabled("%s   ·   %.2fx   ·   %d / %d 단계", full ? "문장 전체" : "짧은 구절",
@@ -3840,22 +4010,31 @@ struct App {
 
         // 단어를 누르면 실제 배우가 해당 부분을 발음한 구간만 한 번 듣는다.
         if (!textHidden()) {
+            const auto* guide=currentGuide();
             ImGui::PushFont(nullptr, 23*uiScale);
             for (int i = part.first; i < part.last; ++i) {
                 const Word& w = lesson.words[i];
                 ImGui::PushID(i);
                 if (i > part.first) nextControl((ImGui::CalcTextSize(w.text.c_str()).x + 2*ImGui::GetStyle().FramePadding.x)/uiScale);
-                const bool highlight = soloWord >= 0 ? i == soloWord : listening && now >= w.startMs && now < w.endMs;
+                const bool highlight = soloWord >= 0 ? (i==soloWord || (linkedPair && i==soloWord+1)) :
+                                       listening && now >= w.startMs && now < w.endMs;
+                bool focus=guide && guide->focus==i-part.first;
+                if (focus) ImGui::PushStyleColor(ImGuiCol_Text,gold);
                 if (highlight) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.07f,0.47f,0.43f,1));
                 if (ImGui::Button((w.text+"###sound").c_str())) listenDrill(drillStep, i);
                 if (highlight) ImGui::PopStyleColor();
+                if (focus) ImGui::PopStyleColor();
                 ImGui::PopID();
             }
             ImGui::PopFont();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("%s", !part.hint.empty() ? part.hint.c_str() :
-                               "어려운 단어를 누르면 배우가 그 단어를 말하는 부분만 들을 수 있어요.");
-            ImGui::PopStyleColor();
+            if (guide) drawGuide(*guide);
+            if (guide && !part.hint.empty() && std::any_of(guide->words.begin(),guide->words.end(),[&](const auto& w) {
+                return !w.link.empty() && w.link.substr(0,w.link.find("  "))==part.hint.substr(0,part.hint.find("  "));
+            })) {
+                ImGui::PushStyleColor(ImGuiCol_Text,ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::TextWrapped("%s",part.hint.c_str());
+                ImGui::PopStyleColor();
+            } else ImGui::TextDisabled("단어를 누르면 그 부분의 원음을 다시 듣습니다.");
         } else {
             ImGui::TextDisabled("원문을 숨겼습니다. H로 다시 볼 수 있습니다.");
         }
@@ -3874,7 +4053,9 @@ struct App {
             nextControl(121);
             if (ImGui::Button("또박또박 듣기")) {
                 pauseDrill();
-                tts.speak(soloWord >= 0 ? lesson.words[soloWord].text : lesson.part(drillStep).text, -4, Lang::En);
+                std::string sample=soloWord >= 0 ? lesson.words[soloWord].text : lesson.part(drillStep).text;
+                if (linkedPair) sample+=" "+lesson.words[soloWord+1].text;
+                tts.speak(sample, -4, Lang::En);
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("시스템 영어 음성으로 천천히 읽습니다. 다시 R을 누르면 배우의 원음으로 돌아갑니다.");
         }
@@ -4198,6 +4379,7 @@ struct App {
             return;
         }
         if (io.KeyCtrl || io.KeyAlt || io.KeySuper) return;
+        if (video.lang==Lang::En && ImGui::IsKeyPressed(ImGuiKey_P,false)) { toggleGuide(); return; }
         if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
             if (mode == Mode::Drill) stopAll();
             else if (canDrill()) startDrill(std::max(0,current));
@@ -4244,6 +4426,12 @@ struct App {
         else if (cmd == "wait") scriptWaitUntil = Clock::now() + std::chrono::milliseconds((int)(std::stod(arg) * 1000));
         else if (cmd == "play") playSegment(std::stoi(arg), loopsSetting);
         else if (cmd == "drill") startDrill(std::stoi(arg));
+        else if (cmd=="guide_dump") {
+            if (const auto* g=currentGuide()) {
+                fprintf(stderr,"[guide] timed=%d measured=%d reading=%s links=%s silent=%s stress=%s\n",
+                        g->timed,g->measured,g->reading.c_str(),g->links.c_str(),g->silent.c_str(),g->emphasis.c_str());
+            } else fprintf(stderr,"[guide] hidden\n");
+        }
         else if (cmd == "drill_dump" && mode == Mode::Drill) {
             fprintf(stderr,"[drill] phase=%d step=%d/%d parts=%d matched=%d rate=%.2f end=%d count=%d\n",
                     (int)drillPhase, drillStep+1, lesson.steps(), (int)lesson.parts.size(), lesson.matched,
@@ -4406,8 +4594,9 @@ struct App {
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float rightW = showList ? std::min(avail.x * 0.40f, std::clamp(avail.x * 0.335f, 335.0f * uiScale, 540.0f * uiScale)) : 0;
             const float leftW = showList ? avail.x - rightW - gap : avail.x;
-            const float extra = mode == Mode::Drill ? 36.f :
-                                (showDictation ? 34.f : 0.f) + (haveScore && scoreSeg == current ? 82.f : 0.f);
+            const float guideH=showGuide && video.lang==Lang::En && !textHidden() ? 50.f : 0.f;
+            const float extra = mode == Mode::Drill ? 36.f+guideH :
+                                guideH + (showDictation ? 34.f : 0.f) + (haveScore && scoreSeg == current ? 82.f : 0.f);
             const float bottomH = std::min(avail.y * 0.55f, (286.f + extra) * uiScale);
             ImGui::BeginGroup();
             drawVideoPanel(ImVec2(leftW, std::max(1.f, avail.y - bottomH - ImGui::GetStyle().ItemSpacing.y)));
