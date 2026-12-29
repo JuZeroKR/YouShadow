@@ -511,10 +511,27 @@ std::vector<Cue> parseCues(const std::string& path, Lang lang) {
     return cues;
 }
 
-std::vector<Segment> cuesToLines(const std::vector<Cue>& cues) {
+std::vector<Segment> cuesToLines(const std::vector<Cue>& cues, Lang lang) {
     std::vector<Segment> segs;
+    bool canJoin = false;
     for (const auto& c : cues) {
-        for (const auto& line : splitSpeakers(c)) {
+        const auto lines = splitSpeakers(c);
+        const auto first = c.text.find_first_not_of(" \t\r\n");
+        const bool dialogue = lines.size() == 1 && first != std::string::npos && c.text[first] != '-';
+        if (lang == Lang::En && canJoin && dialogue) {
+            auto& prev = segs.back();
+            const auto& line = lines.front();
+            const int gap = line.startMs - prev.endMs;
+            if (gap >= -100 && gap <= 400 && line.endMs - prev.startMs <= 10500 &&
+                std::count(prev.text.begin(), prev.text.end(), ' ') + std::count(line.text.begin(), line.text.end(), ' ') <= 26 &&
+                transcript::continuesEnglish(prev.text, line.text)) {
+                prev.text += " " + line.text;
+                prev.endMs = std::max(prev.endMs, line.endMs);
+                continue;
+            }
+        }
+        canJoin = dialogue;
+        for (const auto& line : lines) {
             Segment s;
             s.idx = (int)segs.size();
             s.startMs = line.startMs;

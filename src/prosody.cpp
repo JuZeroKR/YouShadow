@@ -616,8 +616,8 @@ Result compare(const Track& orig, const std::vector<Word>& origWords,
         std::vector<std::string> origTexts, userTexts;
         for (const auto& w : origWords) origTexts.push_back(w.text);
         for (const auto& w : userWords) userTexts.push_back(w.text);
-        const auto mapO = alignTokens(refText, origTexts, lang);
-        const auto mapU = alignTokens(refText, userTexts, lang);
+        const auto mapO = alignTokens(refText, origTexts, lang, true);
+        const auto mapU = alignTokens(refText, userTexts, lang, true);
         for (size_t i = 0; i < refTokens.size() && i < mapO.size() && i < mapU.size(); ++i) {
             if (mapO[i] < 0 || mapU[i] < 0) continue;
             const auto& wo = origWords[(size_t)mapO[i]];
@@ -628,6 +628,18 @@ Result compare(const Track& orig, const std::vector<Word>& origWords,
             p.origStartMs = wo.startMs; p.origEndMs = wo.endMs;
             p.userStartMs = wu.startMs; p.userEndMs = wu.endMs;
             anchors.push_back(p);
+        }
+        // 축약형처럼 1대1 시각은 없어도 문장으로는 맞는 경우 전체 비교를 허용한다.
+        if (anchors.size() * 2 < refTokens.size()) {
+            auto enoughMatches = [&](const std::vector<std::string>& words) {
+                std::string text;
+                for (const auto& w : words) { text += w; text += ' '; }
+                return scoreTranscript(refText, text, lang).matched * 2 >= (int)refTokens.size();
+            };
+            if (!enoughMatches(origTexts) || !enoughMatches(userTexts)) {
+                r.note = "원문과 맞는 단어가 적어 소리 비교를 생략했습니다.";
+                return r;
+            }
         }
     }
     const int A = (int)anchors.size();
@@ -789,6 +801,7 @@ Result compare(const Track& orig, const std::vector<Word>& origWords,
                 if (d == 0) continue;
                 const long j = (long)i + d;
                 if (j < 0 || j >= (long)anchors.size() || !anchors[(size_t)j].hasSound) continue;
+                if (anchors[(size_t)j].text == anchors[i].text) continue;
                 const float dd = mfccDtw(orig, wf[i].o0, wf[i].o1, user, wf[(size_t)j].u0, wf[(size_t)j].u1);
                 if (dd >= 0.f) { b += dd; ++nb; }
             }

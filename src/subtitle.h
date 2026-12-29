@@ -31,7 +31,8 @@ std::vector<Cue> parseCues(const std::string& path, Lang lang);
 
 // 장면을 대사 단위 문장으로: "- A - B" 처럼 두 사람 대사가 한 장면에 있으면 나누고(시간은 글자 수 비례),
 // 앞의 "- " 를 떼고, "year,it's" / "shot.Come" 처럼 붙은 문장 부호 뒤를 띄운다.
-std::vector<Segment> cuesToLines(const std::vector<Cue>& cues);
+// 영어는 화자 표시가 없고 앞뒤가 한 문장으로 이어지는 가까운 큐를 합친다.
+std::vector<Segment> cuesToLines(const std::vector<Cue>& cues, Lang lang = Lang::En);
 
 // 자막 제작 실수로 붙은 두 단어를 뗀다: "beenafter" → "been after", "you'reout," → "you're out,".
 // isWord(소문자 단어) 는 사전의 표제어 · 변화형인지 (EnDict::isKnownWord). 사전에 없는 토큰을, 두 조각이 모두 사전에 있고

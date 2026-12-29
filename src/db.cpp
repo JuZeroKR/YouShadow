@@ -25,7 +25,7 @@ public:
     Stmt& bind(int i, long long v) { sqlite3_bind_int64(st_, i, v); return *this; }
     Stmt& bind(int i, double v) { sqlite3_bind_double(st_, i, v); return *this; }
     bool step() { return sqlite3_step(st_) == SQLITE_ROW; }
-    void run() { sqlite3_step(st_); }
+    bool run() { return sqlite3_step(st_) == SQLITE_DONE; }
     int colInt(int i) const { return sqlite3_column_int(st_, i); }
     long long colInt64(int i) const { return sqlite3_column_int64(st_, i); }
     double colDouble(int i) const { return sqlite3_column_double(st_, i); }
@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS videos(
 CREATE TABLE IF NOT EXISTS segments(
   video_id TEXT, idx INTEGER, start_ms INTEGER, end_ms INTEGER, text TEXT,
   PRIMARY KEY(video_id, idx));
+CREATE TABLE IF NOT EXISTS practice_spans(
+  video_id TEXT NOT NULL, seg_idx INTEGER NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+  PRIMARY KEY(video_id, seg_idx), CHECK(start_ms >= 0 AND end_ms > start_ms));
 CREATE TABLE IF NOT EXISTS practices(
   id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT, seg_idx INTEGER, mode TEXT,
   at TEXT, recording_path TEXT, score REAL);
@@ -188,6 +191,25 @@ void Db::upsertSegments(const std::string& id, const std::vector<Segment>& segs)
     exec("COMMIT");
 }
 
+std::map<int, PracticeSpan> Db::practiceSpans(const std::string& videoId) const {
+    std::map<int, PracticeSpan> out;
+    Stmt st(db_, "SELECT seg_idx, start_ms, end_ms FROM practice_spans WHERE video_id=?");
+    st.bind(1, videoId);
+    while (st.step()) out[st.colInt(0)] = {st.colInt(1), st.colInt(2)};
+    return out;
+}
+
+bool Db::setPracticeSpan(const std::string& videoId, int segIdx, PracticeSpan span) {
+    if (segIdx < 0 || span.startMs < 0 || span.endMs <= span.startMs) return false;
+    return Stmt(db_, "INSERT OR REPLACE INTO practice_spans(video_id,seg_idx,start_ms,end_ms) VALUES(?,?,?,?)")
+        .bind(1, videoId).bind(2, segIdx).bind(3, span.startMs).bind(4, span.endMs).run();
+}
+
+bool Db::clearPracticeSpan(const std::string& videoId, int segIdx) {
+    return Stmt(db_, "DELETE FROM practice_spans WHERE video_id=? AND seg_idx=?")
+        .bind(1, videoId).bind(2, segIdx).run();
+}
+
 // ---------------- 연습 이력 ----------------
 
 long long Db::addPractice(const PracticeRow& row) {
@@ -225,7 +247,8 @@ std::map<int, int> Db::countsFor(const std::string& videoId) const {
 
 bool Db::hasRecords(const std::string& videoId) const {
     for (const char* sql : {"SELECT 1 FROM practices WHERE video_id=? LIMIT 1", "SELECT 1 FROM segment_state WHERE video_id=? LIMIT 1",
-                            "SELECT 1 FROM expressions WHERE video_id=? LIMIT 1"}) {
+                            "SELECT 1 FROM expressions WHERE video_id=? LIMIT 1", "SELECT 1 FROM explanations WHERE video_id=? LIMIT 1",
+                            "SELECT 1 FROM readings WHERE video_id=? LIMIT 1", "SELECT 1 FROM practice_spans WHERE video_id=? LIMIT 1"}) {
         Stmt st(db_, sql);
         st.bind(1, videoId);
         if (st.step()) return true;
@@ -416,6 +439,7 @@ void Db::deleteVideo(const std::string& videoId) {
     Stmt(db_, "DELETE FROM practices WHERE video_id = ?").bind(1, videoId).run();
     Stmt(db_, "DELETE FROM segment_state WHERE video_id = ?").bind(1, videoId).run();
     Stmt(db_, "DELETE FROM segments WHERE video_id = ?").bind(1, videoId).run();
+    Stmt(db_, "DELETE FROM practice_spans WHERE video_id = ?").bind(1, videoId).run();
     Stmt(db_, "DELETE FROM seg_words WHERE video_id = ?").bind(1, videoId).run();  // 문장이 다시 나뉠 수 있으니 원음 단어 캐시도 지운다
     Stmt(db_, "DELETE FROM videos WHERE id = ?").bind(1, videoId).run();
     exec("COMMIT");

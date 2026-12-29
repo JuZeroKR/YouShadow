@@ -24,7 +24,7 @@ Paste a link and it downloads the video with English subtitles, splits them into
 
 - **Load a video**: YouTube URL → yt-dlp downloads a 720p video and English subtitles (json3). If there are no subtitles, or YouTube blocks the subtitle request, a transcript is generated with whisper.cpp
 - **Your own video files**: open mkv / mp4 / avi / mov / webm files from your PC with [파일 열기] or by dropping them onto the window. A subtitle with the same name in the same folder (.smi / .srt / .vtt, including variants like `name.en.srt`) is picked up automatically; otherwise an English subtitle track inside the video is extracted, and failing that whisper generates a transcript. SMI files are read in CP949, UTF-8, or UTF-16, and when several languages are present the English class is chosen; if several subtitles share the video's name (.smi and .srt, say), the one with the most English wins. The video itself is not copied — only its path is remembered
-  - **One line per dialogue**: subtitle files keep each cue as one sentence. A cue holding two speakers (`- Yes. - Thank you.`) is split, punctuation glued by subtitle typos is spaced (`year,it's` → `year, it's`), and credit/URL or symbol-only lines are dropped
+  - **Dialogue boundaries** split marked speaker changes such as `- Yes. - Thank you.` and join likely English continuations across cues no more than 400 ms apart. Korean translations follow the resulting intervals.
   - **Korean subtitles**: the Korean class inside an SMI, or a `name_k.srt` / `name.ko.srt` next to the video, is matched by time to the English lines and shown under the video subtitle and in the sentence list. Untick [한국어 자막] (shortcut K) to practise without the translation
 - **Japanese mode**: pick English or Japanese as the study language on the home screen. Japanese videos download Japanese subtitles, each sentence is split into morphemes with the **Korean pronunciation** under every token and a whole-sentence pronunciation line under the subtitle (so you can shadow even when you cannot read the kanji). Click a token for its base form, reading (hiragana), Korean pronunciation, part of speech and English meaning
   - **Offline dictionary**: press [일본어 사전 받기] once to download a ~17MB pack and segmentation, readings, pronunciation and meanings all work without AI. Segmentation is an in-house Viterbi lattice over MeCab's IPADIC dictionary (`src/jadict.cpp`); meanings are JMdict English glosses. Pronunciation rules such as the particle は→와 and long vowels (とうきょう→토쿄) follow the dictionary's pronunciation field
@@ -32,14 +32,19 @@ Paste a link and it downloads the video with English subtitles, splits them into
   - Scoring uses the multilingual whisper small model (466MB), converting both the original and the recognised text to kana readings before comparing, so kanji/kana spelling differences do not count as errors
   - Spoken pronunciation uses a Japanese voice when present (Windows: Settings > Add voices > Japanese; macOS has Kyoko built in); otherwise the Korean voice reads the Korean transliteration
   - Untick [읽기·발음 표시] (shortcut P) to hide every reading/pronunciation hint — under the tokens, the reading lines, under the subtitle, and in the sentence list — so you can practise reading the kanji yourself; clicking a word still reveals it in the popup
-- **Sentence splitting**: word timestamps are split into sentences by punctuation, silence, and length (Japanese: 。！？ and character count)
+- **Sentence splitting** considers punctuation, pauses and speaker changes. Long English passages are divided into groups of up to 40 words using clause boundaries, duration and the lengths on both sides. Words sharing a caption timestamp receive estimated times based on character count. Japanese uses 。！？ and character count.
+  - Older videos with available subtitles and no study records update on reopening. If a video has history or bookmarks, use [새 분할로 열기] in the [문장] tab to create a separate library entry with its own progress. The original entry keeps its recordings and history. Both entries share the media.
+  - Use Ctrl+F to search visible original or Korean captions. Enter plays the first match and [초기화] clears the search.
+  - Press G to adjust the start and end of a sentence in steps of 0.1 or 0.5 seconds within three seconds of the original clip. Press Space to preview without logging a practice session. Save to apply the new range to sentence playback, recording practice and sound comparison. [자동으로 되돌리기] restores automatic timing.
 - **Playback**: video via libmpv. Click a sentence to play it, loop, 0.5x–1.5x speed (pitch preserved), current sentence highlighted during free playback
 - **Practice modes**
   - Shadowing: speak along with the original (recording continues until you finish, even after the clip ends)
   - Repeat-after-me: listen → speak → hear the original and your recording back to back
   - Record only: record right away without hearing the original (for drilling the same sentence)
   - Auto-stop on silence (background noise is measured to auto-tune sensitivity), or press Space to stop manually
-- **Scoring**: your recording is transcribed with whisper and aligned word by word against the original. Shows accuracy % with correct / missing / misheard / extra words. Fillers ("uh", "um") and sound-effect tags are ignored
+- **Scoring** aligns recognized speech or a typed answer with the reference and highlights missing, different and extra words. Accuracy equals matches divided by the reference count plus extras, using characters for Japanese. Common English contractions, numbers from 0 to 99 and hyphenated words can match their written-out forms. Fillers and sound tags are skipped.
+  - Very short or near-silent recordings and empty recognition results receive no score. Use [최근 녹음 다시 채점] in [기록] to check the latest recording without changing the saved score.
+  - English sound comparisons skip unrelated word pairs and are withheld when too few words match. A manually adjusted clip uses exactly the chosen range without extra audio at either end.
   - **Intonation · rhythm · stress**: three more scores next to the accuracy, computed offline on your PC with no AI. Intonation converts both the original speaker's and your pitch curves to semitones relative to each speaker's own median (so a high or low voice does not matter), aligns them in time with DTW and compares. Rhythm uses whisper word timings to compare per-word duration ratios, pauses and overall speed; stress compares per-word relative loudness. Both pitch curves and word ticks are drawn over the waveforms (your waveform also carries the original curve as a dashed ghost), and each word button shows what to change there ("길게 · 세게 · 높게" = longer · stronger · higher). **Right-click** a word to hear the original speaker's word followed by yours. Word timings come from whisper's DTW token alignment, trimmed to the audio; because subtitle cues drift from the actual speech, the original is read with 300 ms of margin on both sides and only the words matching the reference sentence are used
   - The first time a sentence is scored the original clip is also transcribed once with whisper to get word timings, so it takes about twice as long; the timings are cached after that. Sources with loud background music are less reliable, and anything that cannot be measured is hidden rather than shown as 0
 - **Sentence drills** ([학습] tab)
@@ -160,6 +165,8 @@ When run from the repo root (dev mode) it uses `data/` and `models/`; otherwise 
 | Key | Action |
 |---|---|
 | Space | play / pause; while recording, stop the recording |
+| Ctrl+F | search visible captions and use Enter to play the first match |
+| G | adjust the current sentence and use Space to preview |
 | ← / → | previous / next sentence |
 | R | replay current sentence |
 | S | shadowing |
@@ -214,6 +221,7 @@ src/
   tts.cpp/.mm     word pronunciation (Windows: SAPI, macOS: AVSpeechSynthesizer)
   paths.cpp       data/model paths, bundled-tool PATH, hidden process execution
   main.cpp        CLI version (early prototype)
+  practice_test.cpp  offline segmentation and scoring tests
   stt_test.cpp    STT + scoring test tool
   prosody_test.cpp  intonation · rhythm · stress analysis test tool
 scripts/setup-deps.ps1 · .sh   dependency setup (Windows · macOS)

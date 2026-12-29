@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
     auto r = scoreTranscript(s.text, heard);
     std::cout << "원문 : " << s.text << "\n";
     std::cout << "인식 : " << heard << "\n";
-    std::cout << "점수 : " << (int)r.accuracy << "% (" << r.matched << "/" << r.total << ")\n";
+    std::cout << "점수 : " << (int)r.accuracy << "% (" << r.matched << "/" << r.total + r.extra << ")\n";
     for (const auto& m : r.marks) {
         const char* k = m.kind == WordMark::Match ? "=" : m.kind == WordMark::Missing ? "-" : m.kind == WordMark::Wrong ? "~" : "+";
         std::cout << k << m.text << (m.kind == WordMark::Wrong ? "(" + m.heard + ")" : "") << " ";

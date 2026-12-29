@@ -13,14 +13,7 @@ namespace transcript {
 
 namespace {
 
-std::string trim(const std::string& s) {
-    size_t b = 0, e = s.size();
-    while (b < e && std::isspace((unsigned char)s[b])) ++b;
-    while (e > b && std::isspace((unsigned char)s[e - 1])) --e;
-    return s.substr(b, e - b);
-}
-
-// 자막 태그 제거: [Music], [laughter], [ __ ] 같은 대괄호 표기와 화자 전환 표시 ">>"
+// [Music], [laughter], [ __ ] 같은 대괄호 표기 제거
 std::string stripTags(std::string s) {
     for (;;) {
         size_t a = s.find('[');
@@ -29,7 +22,6 @@ std::string stripTags(std::string s) {
         if (b == std::string::npos) { s.erase(a); break; }
         s.erase(a, b - a + 1);
     }
-    for (size_t p; (p = s.find(">>")) != std::string::npos;) s.erase(p, 2);
     return s;
 }
 
@@ -37,6 +29,7 @@ std::vector<Word> collectWords(const json& doc) {
     std::vector<Word> words;
     if (!doc.contains("events")) return words;
 
+    bool newSpeaker = false;
     for (const auto& ev : doc["events"]) {
         if (!ev.contains("segs")) continue;
         const int evStart = ev.value("tStartMs", 0);
@@ -46,32 +39,23 @@ std::vector<Word> collectWords(const json& doc) {
         for (const auto& seg : ev["segs"]) {
             std::string utf8 = stripTags(seg.value("utf8", ""));
             const int offset = seg.value("tOffsetMs", 0);
-            // 자동 자막은 단어마다 seg 하나, 수동 자막은 한 seg에 문장 전체가 온다.
-            std::istringstream ss(utf8);
-            std::string tok;
-            while (ss >> tok) {
-                tok = trim(tok);
-                if (tok.empty()) continue;
-                words.push_back({tok, evStart + offset, evEnd});
+            // >> 가 단독 seg 이거나 첫 단어에 붙은 경우 모두 다음 단어로 넘긴다.
+            for (size_t pos = 0;;) {
+                size_t marker = utf8.find(">>", pos);
+                std::istringstream ss(utf8.substr(pos, marker - pos));
+                for (std::string tok; ss >> tok;) {
+                    const int start = std::max(words.empty() ? 0 : words.back().startMs, evStart + offset);
+                    words.push_back({tok, start, evEnd, newSpeaker});
+                    newSpeaker = false;
+                }
+                if (marker == std::string::npos) break;
+                newSpeaker = true;
+                pos = marker + 2;
             }
         }
     }
     return words;
 }
-
-bool endsSentence(const std::string& w) {
-    if (w.empty()) return false;
-    char c = w.back();
-    if (c == '"' || c == '\'' || c == ')') {
-        if (w.size() < 2) return false;
-        c = w[w.size() - 2];
-    }
-    return c == '.' || c == '?' || c == '!';
-}
-
-}  // namespace
-
-namespace {
 
 size_t utf8Len(const std::string& s) {
     size_t n = 0;
@@ -128,38 +112,142 @@ bool endsClause(const std::string& w) {
     return c == ',' || c == ';' || c == ':' || c == '"' || (w.size() >= 2 && w[w.size() - 1] == '-' && w[w.size() - 2] == '-');
 }
 
-// 영어 조각이 길이 한도에 닿았을 때 [begin, i] 안에서 가장 자연스러운 자를 자리. 쉼표 · 접속사 앞 · 긴 쉼을 고르고 기능어 뒤는 피한다.
-size_t bestBreak(const std::vector<Word>& words, size_t begin, size_t i) {
-    const size_t lo = std::max(begin + 4, i >= 20 ? i - 20 : begin + 4);
-    size_t best = i;
-    int bestScore = -1;
-    for (size_t j = lo; j < i; ++j) {
-        if (isFunctionWord(words[j].text)) continue;
-        int score = 0;
-        if (endsClause(words[j].text)) score += 100;
-        if (startsClause(words[j + 1].text)) score += 40;
-        score += std::min(60, std::max(0, words[j + 1].startMs - words[j].endMs) / 10);  // 쉼 100 ms 당 10 점, 최대 60
-        if (score > bestScore || (score == bestScore && score > 0)) { bestScore = score; best = j; }  // 같은 점수면 뒤쪽(긴 조각)을
+// 한 큐 안에서 같은 시작 시각을 공유하는 단어들만 글자 수로 시간을 나눈다.
+// 실제 단어별 시각은 유지하고, 다음 큐가 겹치면 그 시작까지만 쓴다.
+void distributeTimes(std::vector<Word>& words) {
+    for (size_t a = 0, b; a < words.size(); a = b) {
+        b = a + 1;
+        while (b < words.size() && words[b].startMs == words[a].startMs) ++b;
+        const int start = words[a].startMs;
+        int end = words[b - 1].endMs;
+        if (end <= start) end = b < words.size() ? words[b].startMs : start + 300;
+        if (b < words.size()) end = std::min(end, words[b].startMs);
+        end = std::max(start, end);
+        if (b == a + 1) { words[a].endMs = end; continue; }
+        size_t total = 0, used = 0;
+        for (size_t i = a; i < b; ++i) total += utf8Len(words[i].text) + 1;
+        for (size_t i = a; i < b; ++i) {
+            words[i].startMs = start + (int)((end - start) * (long long)used / total);
+            used += utf8Len(words[i].text) + 1;
+            words[i].endMs = start + (int)((end - start) * (long long)used / total);
+        }
     }
-    if (bestScore > 0) return best;
-    // 쉼표도 쉼도 없으면 기능어로 끝나지만 않는 가장 뒤 자리
-    for (size_t j = i; j > lo; --j) if (!isFunctionWord(words[j].text)) return j;
-    return i;
+}
+
+std::string lower(std::string w) {
+    for (char& c : w) c = (char)std::tolower((unsigned char)c);
+    return w;
+}
+
+bool titleOrInitial(const std::string& w) {
+    const std::string t = lower(w);
+    return t == "mr." || t == "mrs." || t == "ms." || t == "dr." || t == "prof." ||
+           t == "e.g." || t == "i.e." || (w.size() == 2 && w[1] == '.' && std::isupper((unsigned char)w[0]));
+}
+
+// "How are you"처럼 대명사로 끝나는 말도 화자가 바뀌면 완결될 수 있다.
+bool needsContinuation(const std::string& w) {
+    const std::string t = lower(w);
+    return t == "a" || t == "an" || t == "the" || t == "to" || t == "of" || t == "and" ||
+           t == "but" || t == "or" || t == "my" || t == "your" || t == "our" || t == "their" ||
+           t == "for" || t == "into" || t == "because" || t == "if" || t == "with";
+}
+
+bool endsEnglish(std::string w, const std::string& next) {
+    while (!w.empty() && (w.back() == '"' || w.back() == '\'' || w.back() == ')')) w.pop_back();
+    for (const char* q : {"”", "’"}) {
+        if (w.size() >= 3 && w.compare(w.size() - 3, 3, q) == 0) w.resize(w.size() - 3);
+    }
+    if (w.empty()) return false;
+    if (w.back() == '!' || w.back() == '?') return true;
+    if (w.back() != '.' || titleOrInitial(w)) return false;
+    // U.S. policy, 3 p.m. today, Well... maybe
+    return w.find('.') == w.size() - 1 || next.empty() || !std::islower((unsigned char)next.front());
+}
+
+// 영어 문장 전체를 보고 나눌 위치를 고른다. 한 곳만 보고 잘라서 맨 끝에 두세 단어가
+// 남지 않게 한다. 쉼표, 새 절, 발화 사이 쉼을 선호하고 기능어 바로 뒤는 피한다.
+int breakCost(const Word& left, const Word& right) {
+    if (titleOrInitial(left.text)) return 400;
+    const bool comma = endsClause(left.text);
+    if (!comma && isFunctionWord(left.text)) return 240;
+    const int gap = std::max(0, right.startMs - left.endMs);
+    // 자동 자막은 끝 시각이 다음 단어 시작과 같아 쉼이 지워진다. 긴 간격은 약한 단서로만 쓴다.
+    const int interval = right.startMs - left.startMs;
+    const std::string next = lower(right.text);
+    int cost = 100;
+    if (comma) cost -= 85;
+    if (startsClause(next)) cost -= 55;
+    else if (next == "i" || next == "we" || next == "you" || next == "he" || next == "she" ||
+             next == "they" || next == "it" || next == "i'm" || next == "that's") cost -= 34;
+    cost -= std::clamp(gap / 7, 0, 70);
+    if (!gap) cost -= std::clamp((interval - 450) / 12, 0, 35);
+    return std::max(0, cost);
+}
+
+void splitEnglishRun(const std::vector<Word>& words, size_t first, size_t end, std::vector<Segment>& out) {
+    const size_t n = end - first;
+    std::vector<int> costs(n + 1, 0), boundary(n + 1, 0);
+    for (size_t i = 1; i < n; ++i) boundary[i] = breakCost(words[first + i - 1], words[first + i]);
+    std::vector<size_t> next(n);
+    for (size_t a = n; a-- > 0;) {
+        int best = -1;
+        for (size_t b = a + 1; b <= n && b - a <= 40; ++b) {
+            const int count = (int)(b - a);
+            const int ms = words[first + b - 1].endMs - words[first + a].startMs;
+            int cost = costs[b] + 60 + std::max(0, 6 - count) * 30 +
+                       std::max(0, count - 18) * 7 + std::max(0, ms - 8000) / 100;
+            cost += boundary[b];
+            if (best < 0 || cost <= best) { best = cost; next[a] = b; }
+        }
+        costs[a] = best;
+    }
+    for (size_t a = 0; a < n; a = next[a]) {
+        const size_t b = next[a];
+        Segment s;
+        s.startMs = words[first + a].startMs;
+        s.endMs = words[first + b - 1].endMs;
+        for (size_t i = a; i < b; ++i) {
+            if (i != a) s.text += ' ';
+            s.text += words[first + i].text;
+        }
+        out.push_back(std::move(s));
+    }
 }
 
 }  // namespace
+
+bool continuesEnglish(const std::string& left, const std::string& right) {
+    if (left.empty() || right.empty()) return false;
+    const std::string last = left.substr(left.find_last_of(" \t") + 1);
+    if (endsEnglish(last, right) || last.empty() || last.back() == '-' || last.back() == ':') return false;
+    return std::islower((unsigned char)right.front()) || titleOrInitial(last) || needsContinuation(last);
+}
 
 std::vector<Segment> splitWords(std::vector<Word> words, Lang lang) {
     std::vector<Segment> segs;
     if (words.empty()) return segs;
     const bool ja = lang == Lang::Ja;
 
-    // 단어 끝 시각은 다음 단어 시작으로 잡는 편이 더 정확하다.
-    for (size_t i = 0; i + 1 < words.size(); ++i) {
-        words[i].endMs = std::min(words[i].endMs, std::max(words[i].startMs, words[i + 1].startMs));
-    }
-
-    if (ja) {
+    distributeTimes(words);
+    if (!ja) {
+        size_t first = 0;
+        for (size_t i = 0; i < words.size(); ++i) {
+            if (i + 1 < words.size()) {
+                const auto& w = words[i];
+                const auto& next = words[i + 1];
+                const int gap = next.startMs - w.endMs;
+                const bool pause = gap >= 1300 || (gap >= 800 && !isFunctionWord(w.text) && !titleOrInitial(w.text));
+                // 자동 자막의 >> 는 말이 겹칠 때도 붙는다. 관사/전치사 등으로 끝나는
+                // 미완성 대사 또는 한 단어짜리 추임새만 따로 연습하게 만들지 않는다.
+                const bool turn = next.speakerStart && !needsContinuation(w.text) &&
+                                  (i > first || w.endMs - w.startMs >= 300);
+                if (!turn && !pause && !endsEnglish(w.text, next.text)) continue;
+            }
+            splitEnglishRun(words, first, i + 1, segs);
+            first = i + 1;
+        }
+    } else {
         // 자막 한 줄 안에 문장이 여러 개면 (。！？ 뒤에서) 미리 나눠 둔다. 시간은 글자 수에 비례해 배분.
         std::vector<Word> split;
         for (const auto& w : words) {
@@ -188,67 +276,40 @@ std::vector<Segment> splitWords(std::vector<Word> words, Lang lang) {
             for (size_t k = 0; k < pieces.size(); ++k) {
                 int span = (int)((long long)dur * utf8Len(pieces[k]) / total);
                 int end = k + 1 == pieces.size() ? w.endMs : t + span;
-                split.push_back({pieces[k], t, std::max(end, t + 50)});
+                split.push_back({pieces[k], t, std::max(end, t + 50), k == 0 && w.speakerStart});
                 t = end;
             }
         }
         words.swap(split);
-    }
-
-    // 분할 규칙: 문장 부호로 끝나거나, 침묵이 길거나, 너무 길어지면 끊는다.
-    // 영어는 단어 수, 일본어는 글자 수(자막 덩어리에는 띄어쓰기가 없다) 기준.
-    // 영어는 길이 한도(hardMax)에 닿아도 그 자리에서 자르지 않고 앞쪽의 쉼표 · 접속사 · 쉼 자리에서 자른다 (자동 자막은 문장이 길게 이어진다).
-    // 길어도 자연스러운 쪽을 택하므로 한도는 넉넉하다
-    constexpr int kLongGapMs = 800;
-    constexpr int kSoftGapMs = 250;
-    const int softMax = ja ? 15 : 16;
-    const int hardMax = ja ? 40 : 40;
-
-    size_t begin = 0;
-    int length = 0;  // 현재 조각의 단어 수(영어) 또는 글자 수(일본어)
-    for (size_t i = 0; i < words.size(); ++i) {
-        length += ja ? (int)utf8Len(words[i].text) : 1;
-        const bool last = (i + 1 == words.size());
-        const int gap = last ? 0 : words[i + 1].startMs - words[i].endMs;
-        const bool punct = ja ? endsSentenceJa(words[i].text) : endsSentence(words[i].text);
-
-        bool cut = last || punct || gap >= kLongGapMs ||
-                   (length >= softMax && gap >= kSoftGapMs && (ja || !isFunctionWord(words[i].text)));
-        size_t end = i;
-        if (!cut && length >= hardMax) {
-            cut = true;
-            if (!ja) end = bestBreak(words, begin, i);
+        size_t begin = 0;
+        int length = 0;
+        for (size_t i = 0; i < words.size(); ++i) {
+            length += (int)utf8Len(words[i].text);
+            const bool last = i + 1 == words.size();
+            const int gap = last ? 0 : words[i + 1].startMs - words[i].endMs;
+            if (!last && !words[i + 1].speakerStart && !endsSentenceJa(words[i].text) &&
+                gap < 800 && !(length >= 15 && gap >= 250) && length < 40) continue;
+            Segment s;
+            s.startMs = words[begin].startMs;
+            s.endMs = words[i].endMs;
+            for (size_t k = begin; k <= i; ++k) appendJa(s.text, words[k].text);
+            if (!segs.empty() && !words[begin].speakerStart && length <= 3 &&
+                s.startMs - segs.back().endMs < 500 && !endsSentenceJa(segs.back().text)) {
+                segs.back().endMs = s.endMs;
+                appendJa(segs.back().text, s.text);
+            } else {
+                segs.push_back(std::move(s));
+            }
+            begin = i + 1;
+            length = 0;
         }
-        if (!cut) continue;
-        i = end;
-
-        Segment s;
-        s.startMs = words[begin].startMs;
-        s.endMs = words[i].endMs;
-        for (size_t k = begin; k <= i; ++k) {
-            if (ja) appendJa(s.text, words[k].text);
-            else { if (k > begin) s.text += ' '; s.text += words[k].text; }
-        }
-
-        // 너무 짧은 조각은 직전 세그먼트에 붙인다
-        const bool tiny = ja ? utf8Len(s.text) <= 3 : (i - begin + 1) <= 2;
-        const bool prevEnds = segs.empty() ? true : (ja ? endsSentenceJa(segs.back().text) : endsSentence(segs.back().text));
-        if (!segs.empty() && tiny && s.startMs - segs.back().endMs < 500 && !prevEnds) {
-            segs.back().endMs = s.endMs;
-            if (ja) appendJa(segs.back().text, s.text);
-            else segs.back().text += ' ' + s.text;
-        } else {
-            segs.push_back(s);
-        }
-        begin = i + 1;
-        length = 0;
     }
 
     // 끝 부분에 약간의 여유를 주되 다음 세그먼트와 겹치지 않게 한다.
     for (size_t i = 0; i < segs.size(); ++i) {
-        int pad = segs[i].endMs + 200;
+        int pad = std::max(segs[i].endMs + 200, segs[i].startMs + 300);
         if (i + 1 < segs.size()) pad = std::min(pad, segs[i + 1].startMs);
-        segs[i].endMs = std::max(pad, segs[i].startMs + 300);
+        segs[i].endMs = std::max(pad, segs[i].startMs + 1);
         segs[i].idx = (int)i;
     }
     return segs;

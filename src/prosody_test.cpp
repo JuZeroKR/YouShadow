@@ -162,6 +162,17 @@ void selfTests() {
     Clip a = sentence(kSpecs, contourA);
     Track ta = analyze(a.pcm, a.words);
     {
+        auto bad = a.words;
+        bad[1].text = "zebra";
+        auto r = compare(ta, a.words, ta, bad, kRefText, Lang::En);
+        check("unrelated word has no feedback", r.words.size() == 2 && r.words[0].refIdx == 0 &&
+              r.words[1].refIdx == 2, r.note);
+        bad[0].text = "cloud";
+        r = compare(ta, a.words, ta, bad, kRefText, Lang::En);
+        check("too few matches to compare sounds", !r.haveIntonation && !r.haveRhythm && !r.haveStress &&
+              !r.havePron && r.words.empty() && !r.note.empty(), r.note);
+    }
+    {
         auto r = compare(ta, a.words, ta, a.words, kRefText, Lang::En);
         const bool ok = r.haveIntonation && r.haveRhythm && r.haveStress && r.intonation >= 95 && r.rhythm >= 95 &&
                         r.stress >= 95 && std::fabs(r.speedRatio - 1.f) < 0.01f && r.hints.empty() && !r.rhythmSpeedOnly;

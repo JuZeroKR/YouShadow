@@ -60,12 +60,22 @@ constexpr int kPeakBinMs = 10;
 
 // ---------------- 백그라운드 로딩 ----------------
 
+// 기존 영상의 학습 기록이 있으면 새 분할본은 별도 ID로 보관한다.
+// 미디어와 원본 자막은 공유하고 문장 목록, 녹음, DB의 문장별 데이터만 분리한다.
+const std::string kSplitSuffix = "~v3";
+
+bool isSplitCopy(const std::string& id) {
+    return id.size() > kSplitSuffix.size() &&
+           id.compare(id.size() - kSplitSuffix.size(), kSplitSuffix.size(), kSplitSuffix) == 0;
+}
+
 struct LoadedVideo {
     std::string id, title, dir, videoPath, audioPath;
     Lang lang = Lang::En;
     std::vector<Segment> segs;
     std::vector<std::string> ko;  // 문장별 한국어 자막 (내 영상 파일에 한국어 자막이 있을 때만, 없으면 비어 있음)
     std::vector<float> peaks;  // 파형용 [min,max] per 10ms
+    bool offerSplit = false;  // 기존 기록을 유지하면서 새 분할로 열 수 있다
     bool resplit = false;      // 새 규칙으로 문장을 다시 나눴다 (문장 번호가 바뀌었으니 캐시를 비워야 한다)
 };
 
@@ -73,7 +83,8 @@ struct Loader {
     std::thread th;
     std::mutex m;
     std::string status;
-    bool busy = false, done = false, ok = false;
+    std::atomic<bool> busy{false};
+    bool done = false, ok = false;
     LoadedVideo result;
     Stt* stt = nullptr;
     std::function<bool(const std::string&)> isWord;  // 영어 사전 (붙은 단어 떼기용). 사전이 아직 없으면 비어 있다
@@ -106,16 +117,19 @@ struct Loader {
                 v.id = id;
                 v.lang = lang;
                 v.dir = paths::dataDir() + "/" + id;
+                const bool copy = isSplitCopy(id);
+                const std::string sourceId = copy ? id.substr(0, id.size() - kSplitSuffix.size()) : id;
+                const std::string sourceDir = paths::dataDir() + "/" + sourceId;
                 std::string subtitlePath;
                 bool json3 = false;
                 if (isLocal) {
-                    local::Prepared p = lv.empty() ? local::reopen(v.dir, lang) : local::prepare(lv, ls, v.dir, lang);
+                    local::Prepared p = lv.empty() ? local::reopen(sourceDir, lang) : local::prepare(lv, ls, sourceDir, lang);
                     v.title = p.title;
                     v.videoPath = p.videoPath;
                     v.audioPath = p.audioPath;
                     subtitlePath = p.subtitlePath;
                 } else {
-                    auto dl = yt::download(id, v.dir, lang);
+                    auto dl = yt::download(sourceId, sourceDir, lang);
                     v.title = dl.title.empty() ? id : dl.title;
                     v.videoPath = fs::absolute(dl.videoPath).string();
                     v.audioPath = dl.audioPath;
@@ -123,27 +137,40 @@ struct Loader {
                     json3 = true;
                 }
 
+                if (copy) {
+                    v.title = "[새 분할] " + v.title;
+                    fs::create_directories(fs::u8path(v.dir));
+                }
                 const std::string segPath = v.dir + "/segments.json";
                 v.segs = transcript::load(segPath);
                 bool dirty = false;
-                // 문장 나누기 규칙이 바뀌었으면 (유튜브 자막 · 학습 기록 없음) 저장된 문장을 새 규칙으로 다시 만든다. 어느 판으로 나눴는지는 split.ver 에 적어 둔다
                 const std::string verPath = v.dir + "/split.ver";
                 auto readVer = [&] { std::ifstream in(fs::u8path(verPath)); int ver = 1; in >> ver; return in ? ver : 1; };
-                if (!v.segs.empty() && json3 && !subtitlePath.empty() && mayResplit && readVer() < transcript::kSplitVersion) {
-                    auto fresh = transcript::parseJson3(subtitlePath, lang);
-                    if (!fresh.empty()) {
-                        bool same = fresh.size() == v.segs.size();
-                        for (size_t k = 0; same && k < fresh.size(); ++k) same = fresh[k].text == v.segs[k].text;
-                        if (!same) { v.segs = std::move(fresh); v.resplit = true; }
-                        dirty = true;
+                auto parseSub = [&] {
+                    return json3 ? transcript::parseJson3(subtitlePath, lang)
+                                 : subtitle::cuesToLines(subtitle::parseCues(subtitlePath, lang), lang);
+                };
+                if (v.segs.empty() && !mayResplit)
+                    throw std::runtime_error("학습 기록과 연결된 segments.json이 없습니다. 기존 문장 파일을 복원해 주세요.");
+                if (!v.segs.empty() && !subtitlePath.empty() && readVer() < transcript::kSplitVersion) {
+                    if (mayResplit) {
+                        auto fresh = parseSub();
+                        if (!fresh.empty()) {
+                            v.resplit = !std::equal(fresh.begin(), fresh.end(), v.segs.begin(), v.segs.end(),
+                                [](const Segment& a, const Segment& b) {
+                                    return a.text == b.text && a.startMs == b.startMs && a.endMs == b.endMs;
+                                });
+                            v.segs = std::move(fresh);
+                            dirty = true;
+                        }
+                    } else {
+                        v.offerSplit = !copy;
                     }
                 }
                 if (v.segs.empty()) {
                     dirty = true;
                     if (!subtitlePath.empty()) {
-                        // 자막 파일은 장면(대사) 단위가 이미 깔끔하므로 그대로 문장으로 쓴다
-                        v.segs = json3 ? transcript::parseJson3(subtitlePath, lang)
-                                       : subtitle::cuesToLines(subtitle::parseCues(subtitlePath, lang));
+                        v.segs = parseSub();
                         if (v.segs.empty()) throw std::runtime_error("자막에서 문장을 만들지 못했습니다: " + subtitlePath);
                     } else {
                         if (!stt || !stt->loaded()) {
@@ -164,21 +191,20 @@ struct Loader {
                         if (v.segs.empty()) throw std::runtime_error("음성에서 문장을 찾지 못했습니다");
                     }
                 }
-                if (json3 && dirty) {  // 이 판의 규칙으로 나눴다 (처음 나눴거나 다시 나눴거나)
-                    std::ofstream out(fs::u8path(verPath));
-                    out << transcript::kSplitVersion;
-                }
-                // 자막 제작 실수로 붙은 단어("beenafter") 떼기. 사전이 있을 때만, 이미 저장한 문장도 한 번 고쳐 다시 저장한다
-                if (lang == Lang::En && isWord) {
+                // 이전 기록의 원문은 유지하고 새 분할본에만 단어 교정을 적용한다.
+                if (lang == Lang::En && isWord && mayResplit) {
                     for (auto& s : v.segs) {
                         std::string t = subtitle::splitGlued(s.text, isWord);
                         if (t != s.text) { s.text = std::move(t); dirty = true; }
                     }
                 }
-                if (dirty) transcript::save(v.segs, segPath);
+                if (dirty) {
+                    transcript::save(v.segs, segPath);
+                    if (mayResplit) std::ofstream(fs::u8path(verPath)) << transcript::kSplitVersion;
+                }
                 if (isLocal) {
                     setStatus("한국어 자막 찾는 중...");
-                    auto ko = local::koreanCues(v.videoPath, v.dir);
+                    auto ko = local::koreanCues(v.videoPath, sourceDir);
                     if (!ko.empty()) v.ko = subtitle::alignLines(v.segs, ko);
                 }
                 setStatus("파형 분석 중...");
@@ -250,6 +276,7 @@ struct ScoreJob {
     prosody::Result prosodyResult;
     prosody::Track origTrack, userTrack;  // 곡선 표시용 (원음 / 내 녹음)
     bool haveProsodyTracks = false;       // 두 트랙을 구했다
+    bool exactClip = false;  // 사용자가 지정한 구간은 앞뒤 여유를 붙이지 않는다
     bool origWordsFresh = false;          // 원음 단어 시각을 이번에 새로 인식했다 → DB 에 캐시
     std::string origWordsJsonOut;
     // 자막 시각은 실제 말소리와 수백 ms 어긋나기도 하고 앞뒤 대사의 꼬리가 섞이기도 한다. 그래서 원음은 앞뒤로 kOrigPadMs 넓게 읽어
@@ -261,14 +288,16 @@ struct ScoreJob {
     // origAudioPath 가 비어 있으면 억양 비교를 건너뛴다. origWordsJson 은 DB 에 캐시된 원음 단어 시각 (비어 있으면 원음도 이번에 인식한다)
     void start(Stt* stt, long long pid, std::string reference, std::vector<float> pcm48k, Lang lang, const JaDict* dict,
                std::string origAudioPath, int segStart, int segEnd, std::string origWordsJson,
-               std::string vid, int seg) {
+               std::string vid, int seg, bool manualSpan) {
         if (th.joinable()) th.join();
         {
             std::lock_guard<std::mutex> lock(m);
             running = true; done = false; practiceId = pid; err.clear();
+            exactClip = manualSpan;
             videoId = std::move(vid); segIdx = seg; segStartMs = segStart; segEndMs = segEnd;
         }
-        th = std::thread([this, stt, reference, lang, dict, origAudioPath, segStart, segEnd, origWordsJson, pcm = std::move(pcm48k)] {
+        const int pad = lang == Lang::Ja || manualSpan ? 0 : kOrigPadMs;
+        th = std::thread([this, stt, reference, lang, dict, origAudioPath, segStart, segEnd, origWordsJson, pad, pcm = std::move(pcm48k)] {
             ScoreResult r;
             prosody::Result pr;
             prosody::Track oTrack, uTrack;
@@ -277,7 +306,11 @@ struct ScoreJob {
             std::string e;
             try {
                 auto pcm16 = AudioEngine::resample(pcm, AudioEngine::kSampleRate, Stt::kRate);
-                std::vector<Word> userWords = stt->transcribe(pcm16, {}, &e);
+                std::vector<Word> userWords;
+                if (!hasScorableAudio(pcm16, Stt::kRate))
+                    e = "녹음이 너무 짧거나 소리가 작습니다. 마이크 입력을 확인하고 다시 말해 주세요.";
+                else
+                    userWords = stt->transcribe(pcm16, {}, &e);
                 // transcribeText 와 같은 방식으로 단어를 이어 붙인다
                 std::string heard;
                 for (const auto& w : userWords) { if (!heard.empty()) heard += ' '; heard += w.text; }
@@ -289,10 +322,12 @@ struct ScoreJob {
                         r = scoreTranscript(reference, heard, lang);
                     }
                 }
+                if (e.empty() && !r.total) e = "원문에 채점할 단어가 없습니다.";
+                if (e.empty() && !r.hasAnswer())
+                    e = "인식된 단어가 없습니다. 녹음을 들어 보고 다시 시도해 주세요.";
                 if (e.empty() && !origAudioPath.empty()) {
                     std::vector<float> origPcm;
                     // 일본어는 whisper 가 단어를 나누지 못해 이웃 대사를 걸러 낼 수 없으므로 자막 구간 그대로 읽는다
-                    const int pad = lang == Lang::Ja ? 0 : kOrigPadMs;
                     const int padFront = std::min(pad, segStart);
                     try {
                         origPcm = AudioEngine::loadWavSlice(origAudioPath, segStart - padFront, segEnd + pad, Stt::kRate);
@@ -323,7 +358,7 @@ struct ScoreJob {
                             std::vector<std::string> texts;
                             for (const auto& w : origWords) texts.push_back(w.text);
                             std::vector<char> used(origWords.size(), 0);
-                            for (int j : alignTokens(reference, texts, lang)) if (j >= 0) used[j] = 1;
+                            for (int j : alignTokens(reference, texts, lang, true)) if (j >= 0) used[j] = 1;
                             for (size_t i = 0; i < origWords.size(); ++i) if (used[i]) matched.push_back(origWords[i]);
                         }
                         oTrack = prosody::analyze(origPcm, matched.size() >= 2 ? matched : origWords);
@@ -344,7 +379,7 @@ struct ScoreJob {
             haveProsodyTracks = haveTracks;
             origWordsFresh = fresh;
             origWordsJsonOut = std::move(origJson);
-            origPadMs = std::min(lang == Lang::Ja ? 0 : kOrigPadMs, segStart);
+            origPadMs = std::min(pad, segStart);
             err = e;
             done = true;
         });
@@ -389,11 +424,12 @@ struct OrigWordsJob {
 
 // ---------------- 앱 상태 ----------------
 
-enum class Mode { Idle, Segment, Shadow, ShadowTail, EchoListen, EchoRecord, EchoCompareOrig, EchoCompareMine, Record, MyRec };
+enum class Mode { Idle, Segment, Shadow, ShadowTail, EchoListen, EchoRecord, EchoCompareOrig, EchoCompareMine, Record, MyRec, Preview };
 enum class Tab { None, Sentences, Quiz, Review, Bookmarks, History, Explain, Cards };
 
 const char* modeLabel(Mode m) {
     switch (m) {
+        case Mode::Preview: return "구간 미리 듣기";
         case Mode::Segment: return "문장 재생 중";
         case Mode::Shadow: return "쉐도잉: 원본과 함께 말하세요";
         case Mode::ShadowTail: return "쉐도잉: 마저 말하세요 (끝나면 자동 종료)";
@@ -513,7 +549,12 @@ struct App {
     std::set<int> origWordsMissing;  // DB 에 캐시가 없다고 확인한 문장 (매 프레임 DB 를 두드리지 않게. 인식이 끝나면 비운다)
     std::vector<Word> origRelScratch;  // origWordsFor 가 돌려주는, 구간 시작 기준으로 옮긴 사본
     // 문장의 실제 재생 구간 (ms). 자막 큐가 실제 말과 어긋난 문장은 whisper 단어 시각으로 잡은 구간
-    struct Span { int startMs = 0, endMs = 0; };
+    using Span = PracticeSpan;
+    std::map<int, Span> manualSpans;
+    std::map<int, std::string> manualWords;  // 수동 구간의 단어 시각은 자동 보정 캐시와 분리
+    int editingSeg = -1;
+    Span draftSpan, editBounds;
+    bool editError = false;
 
     LoadedVideo video;
     bool loaded = false;
@@ -533,6 +574,7 @@ struct App {
     float speed = 1.0f;
     bool stopAtEnd = true;
     Clock::time_point seekGrace;
+    double seekTarget = 0;
 
     // 녹음 종료 제어
     bool autoStop = true;
@@ -563,6 +605,7 @@ struct App {
     ScoreResult lastScore;
     // 억양 · 리듬 · 강세 (채점 결과와 함께 들어온다). have 가 true 면 곡선(orig / user) 을 그릴 수 있다
     struct ProsodyView { prosody::Result result; prosody::Track orig, user; bool have = false; int origPadMs = 0; int segStartMs = 0; } lastProsody;
+    std::string scoreNotice;
     std::string scoreRecPath;   // 채점한 녹음 파일. 기록 탭에서 다른 녹음을 들을 땐 그 파형에 곡선을 겹치지 않는다
 
     // 홈(라이브러리) 화면
@@ -861,7 +904,9 @@ struct App {
     bool reviewDirty = true;
     int dueCount = 0;
     int pendingSeg = -1;       // 다른 영상의 복습 항목을 열 때, 로드 후 재생할 문장
-    bool pendingPlay = false;
+    bool pendingPlay = false, pendingSeek = false;
+    char searchBuf[192] = {};
+    bool focusSearch = false;
 
     // ---- 헬퍼 ----
     bool valid(int i) const { return loaded && i >= 0 && i < (int)video.segs.size(); }
@@ -870,12 +915,16 @@ struct App {
 
     void seekTo(double sec) {
         mpv.seek(sec);
+        seekTarget = sec;
         seekGrace = Clock::now() + std::chrono::milliseconds(300);
     }
     bool pastSegmentEnd(double t) {  // spanOf 가 인식을 걸 수 있어 const 가 아니다
         if (!valid(current)) return false;
-        if (Clock::now() < seekGrace || mpv.seeking()) return false;
-        return t >= spanOf(current).endMs / 1000.0;
+        if (mpv.seeking() || Clock::now() + std::chrono::milliseconds(240) < seekGrace) return false;
+        // 짧은 대사는 300 ms가 되기 전에 끝난다. 이동 전 프레임만 걸러 낸다.
+        if (Clock::now() < seekGrace && (t < seekTarget - 0.1 || t > seekTarget + 0.55)) return false;
+        const int end = mode == Mode::Preview ? draftSpan.endMs : spanOf(current).endMs;
+        return t >= end / 1000.0 || mpv.atEnd();
     }
 
     void refreshStats() {
@@ -1152,24 +1201,94 @@ struct App {
         return false;
     }
 
+    // 새 녹음이 먼저 끝나거나 창을 닫아도 직전 결과가 유실되지 않게 수거한다.
+    void collectScore(bool wait = false) {
+        if (wait && scoreJob.th.joinable()) scoreJob.th.join();
+        std::lock_guard<std::mutex> lock(scoreJob.m);
+        if (!scoreJob.done) return;
+        scoreJob.done = false;
+        scoreJob.running = false;
+        scoring = false;
+        if (scoreJob.err.empty()) {
+            const prosody::Result& p = scoreJob.prosodyResult;
+            if (scoreJob.practiceId > 0) {
+                db.setPracticeScore(scoreJob.practiceId, scoreJob.result.accuracy);
+                db.setPracticeProsody(scoreJob.practiceId, p.haveIntonation ? p.intonation : -1,
+                                      p.haveRhythm ? p.rhythm : -1, p.haveStress ? p.stress : -1, p.havePron ? p.pron : -1);
+                historyDirty = libraryDirty = true;
+            }
+            // 원음 단어 시각을 새로 인식했으면 캐시한다 (그 사이 다른 영상을 열었으면 버린다)
+            const bool sameVideo = loaded && scoreJob.videoId == video.id;
+            if (scoreJob.origWordsFresh && sameVideo && valid(scoreJob.segIdx)) {
+                if (scoreJob.exactClip) {
+                    manualWords[scoreJob.segIdx] = scoreJob.origWordsJsonOut;
+                } else {
+                    db.setSegWords(video.id, scoreJob.segIdx, scoreJob.origWordsJsonOut);
+                    origWordsMissing.erase(scoreJob.segIdx);
+                    origWordsCache.erase(scoreJob.segIdx);
+                }
+            }
+            // 화면에는 지금 보고 있는 영상 · 문장의 결과일 때만 반영한다
+            if (sameVideo && scoreJob.segIdx == scoreSeg) {
+                lastScore = scoreJob.result;
+                haveScore = true;
+                lastProsody.result = std::move(scoreJob.prosodyResult);
+                lastProsody.orig = std::move(scoreJob.origTrack);
+                lastProsody.user = std::move(scoreJob.userTrack);
+                lastProsody.have = scoreJob.haveProsodyTracks;
+                lastProsody.origPadMs = scoreJob.origPadMs;
+                lastProsody.segStartMs = scoreJob.segStartMs;
+            }
+            if (loaded) bestScores = db.bestScoresFor(video.id);
+        } else {
+            if (loaded && scoreJob.videoId == video.id && scoreJob.segIdx == scoreSeg)
+                scoreNotice = scoreJob.err;
+        }
+    }
+
     // 현재 문장 · myRec 으로 채점 작업 시작 (단어 정확도 + 억양 · 리듬 · 강세). 원음 단어 시각 캐시가 있으면 함께 넘긴다
     void startScoreJob(long long pid) {
         const auto& s = seg(current);
         const Span sp = spanOf(current);
+        lastScore = {};
+        scoreNotice.clear();
         scoreRecPath = myRecPath;
+        const bool manual = manualSpans.count(current) != 0;
         scoreJob.start(&sttCur(), pid, s.text, myRec, video.lang, jaReady ? &jaDict : nullptr,
-                       video.audioPath, sp.startMs, sp.endMs, db.getSegWords(video.id, current), video.id, current);
+                       video.audioPath, sp.startMs, sp.endMs, manual ? manualWords[current] : db.getSegWords(video.id, current),
+                       video.id, current, manual);
+    }
+
+    // 예전 점수를 덮어쓰지 않고 현재 기준으로 다시 계산해 화면에서 비교한다.
+    void rescoreLast() {
+        if (!valid(current) || recording() || scoreJob.running || !sttCur().loaded()) return;
+        const std::string path = db.lastRecording(video.id, current);
+        try {
+            if (path.empty() || !fs::exists(fs::u8path(path))) { errorPopup = "녹음 파일을 찾을 수 없습니다."; return; }
+            setMyRec(AudioEngine::loadWav(path), path);
+            stopAll();
+            scoring = true;
+            haveScore = false;
+            lastProsody = {};
+            scoreSeg = current;
+            startScoreJob(0);
+        } catch (const std::exception& ex) {
+            scoring = false;
+            errorPopup = ex.what();
+        }
     }
 
     // 녹음 종료 → 저장, 기록, 채점 시작
     long long finishRecording(const char* modeName) {
         auto rec = recorder.stop();
+        collectScore(true);
         std::string path = saveRecording(current, rec);
         setMyRec(std::move(rec), path);
         long long pid = log(current, modeName, path);
         haveScore = false;
         lastProsody = ProsodyView{};
         scoreSeg = current;
+        scoreNotice.clear();
         if (sttCur().loaded()) {
             scoring = true;
             startScoreJob(pid);
@@ -1185,7 +1304,7 @@ struct App {
     int playStartMs(int i) {
         const auto& s = seg(i);
         const Span sp = spanOf(i);
-        if (sp.startMs != s.startMs) return sp.startMs;
+        if (manualSpans.count(i) || sp.startMs != s.startMs) return sp.startMs;
         int lead = 200;
         if (const std::vector<Word>* ow = origWordsFor(i); ow && !ow->empty() && ow->front().startMs < 0) lead = std::max(lead, -ow->front().startMs + 100);
         lead = std::min(lead, 300);
@@ -1212,7 +1331,8 @@ struct App {
         if (!valid(i)) return;
         stopAll();
         current = i;
-        const int dur = seg(i).endMs - seg(i).startMs;
+        const Span sp = spanOf(i);
+        const int dur = sp.endMs - sp.startMs;
         try { beginRecording(1500, dur * 3 + 10000); } catch (const std::exception& e) { message = e.what(); return; }
         mode = Mode::Record;
         scrollToCurrent = true;
@@ -1221,7 +1341,8 @@ struct App {
     void startShadow(int i) {
         if (!valid(i)) return;
         stopAll();
-        const int dur = seg(i).endMs - seg(i).startMs;
+        const Span sp = spanOf(i);
+        const int dur = sp.endMs - sp.startMs;
         try { beginRecording(dur, dur * 3 + 10000); } catch (const std::exception& e) { message = e.what(); return; }
         current = i;
         seekTo(playStartMs(i) / 1000.0);
@@ -1271,12 +1392,16 @@ struct App {
 
     // 아래 패널 받아쓰기 채점: [학습] 탭 리스닝과 같은 방식 · 같은 기록("listen")
     void checkDictation() {
-        if (!valid(current) || dictBuf[0] == '\0') return;
+        if (!valid(current) || dictBuf[0] == '\0' || dictChecked) return;
         if (video.lang == Lang::Ja && jaReady) {
             dictScore = scoreTranscript(jaDict.toReading(seg(current).text, true), jaDict.toReading(dictBuf, true), video.lang);
             dictScore.heard = dictBuf;
         } else {
             dictScore = scoreTranscript(seg(current).text, dictBuf, video.lang);
+        }
+        if (!dictScore.total || !dictScore.hasAnswer()) {
+            infoPopup = "채점할 단어가 없습니다. 원문과 입력한 내용을 확인해 주세요.";
+            return;
         }
         dictChecked = true;
         dictSeg = current;
@@ -1293,6 +1418,10 @@ struct App {
             quizScore.heard = quizBuf;
         } else {
             quizScore = scoreTranscript(seg(quizSeg).text, quizBuf, video.lang);
+        }
+        if (!quizScore.total || !quizScore.hasAnswer()) {
+            infoPopup = "채점할 단어가 없습니다. 원문과 입력한 내용을 확인해 주세요.";
+            return;
         }
         quizChecked = true;
         quizRevealed = true;
@@ -1348,6 +1477,7 @@ struct App {
 
     void openReviewItem(const ReviewItem& it) {
         if (loaded && it.videoId == video.id) {
+            searchBuf[0] = '\0';
             playSegment(it.segIdx, loopsSetting);
             forceTab = Tab::Sentences;
         } else {
@@ -1383,10 +1513,14 @@ struct App {
         }
 
         switch (mode) {
+            case Mode::Preview:
+                if (pastSegmentEnd(t)) stopAll();  // 미리 듣기는 진도나 복습 기록에 넣지 않는다
+                break;
             case Mode::Segment:
                 if (pastSegmentEnd(t)) {
                     if (--loopsLeft > 0) {
                         seekTo(loopStartMs / 1000.0);
+                        mpv.setPaused(false);  // 파일 끝에 닿으면 mpv가 자동 정지한다
                     } else {
                         mpv.setPaused(true);
                         mode = Mode::Idle;
@@ -1559,43 +1693,7 @@ struct App {
                 if (wordJob.hasPending) startWordJob(wordJob.pendingWord, wordJob.pendingSentence, wordJob.pendingAi);
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(scoreJob.m);
-            if (scoreJob.done) {
-                scoreJob.done = false;
-                scoreJob.running = false;
-                scoring = false;
-                if (scoreJob.err.empty()) {
-                    const prosody::Result& p = scoreJob.prosodyResult;
-                    if (scoreJob.practiceId > 0) {
-                        db.setPracticeScore(scoreJob.practiceId, scoreJob.result.accuracy);
-                        db.setPracticeProsody(scoreJob.practiceId, p.haveIntonation ? p.intonation : -1,
-                                              p.haveRhythm ? p.rhythm : -1, p.haveStress ? p.stress : -1, p.havePron ? p.pron : -1);
-                        historyDirty = true;
-                    }
-                    // 원음 단어 시각을 새로 인식했으면 캐시한다 (그 사이 다른 영상을 열었으면 버린다)
-                    const bool sameVideo = loaded && scoreJob.videoId == video.id;
-                    if (scoreJob.origWordsFresh && sameVideo && valid(scoreJob.segIdx)) {
-                        db.setSegWords(video.id, scoreJob.segIdx, scoreJob.origWordsJsonOut);
-                        origWordsCache.erase(scoreJob.segIdx);  // 다음 프레임에 DB 에서 다시 읽는다
-                    }
-                    // 화면에는 지금 보고 있는 영상 · 문장의 결과일 때만 반영한다
-                    if (sameVideo && scoreJob.segIdx == scoreSeg) {
-                        lastScore = scoreJob.result;
-                        haveScore = true;
-                        lastProsody.result = std::move(scoreJob.prosodyResult);
-                        lastProsody.orig = std::move(scoreJob.origTrack);
-                        lastProsody.user = std::move(scoreJob.userTrack);
-                        lastProsody.have = scoreJob.haveProsodyTracks;
-                        lastProsody.origPadMs = scoreJob.origPadMs;
-                        lastProsody.segStartMs = scoreJob.segStartMs;
-                    }
-                    if (loaded) bestScores = db.bestScoresFor(video.id);
-                } else {
-                    message = "채점 실패: " + scoreJob.err;
-                }
-            }
-        }
+        collectScore();
         // 원음 단어 시각 (파형 단어 표시 · 실제 구간용) 수거. 다음 문장 미리 인식은 잠금을 푼 뒤에 건다 (start 가 같은 잠금을 잡는다)
         {
             bool finished = false;
@@ -1656,7 +1754,7 @@ struct App {
             std::vector<std::string> texts;
             for (const auto& w : all) texts.push_back(w.text);
             std::vector<char> used(all.size(), 0);
-            const std::vector<int> al = alignTokens(s.text, texts, video.lang);
+            const std::vector<int> al = alignTokens(s.text, texts, video.lang, true);
             for (int j : al) if (j >= 0) used[j] = 1;
             for (size_t k = 0; k < all.size(); ++k) if (used[k]) ow.words.push_back(all[k]);
             // 문장 앞뒤에서 못 알아들은 단어 수 ("I let this…" 를 "Get this…" 로 들으면 앞 2개) → 구간을 그만큼 더 넓힌다
@@ -1691,9 +1789,11 @@ struct App {
     // 문장 i 의 실제 재생 구간. 넓은 창으로 인식한 단어가 충분히 맞으면 첫 단어 100 ms 앞 ~ 마지막 단어 150 ms 뒤, 아니면 자막 큐 그대로.
     // 자막 큐에서 1.5초 넘게 벗어나지는 않는다 (인식 오류 보호)
     Span spanOf(int i) {
+        if (!valid(i)) return {};
+        if (auto it = manualSpans.find(i); it != manualSpans.end()) return it->second;
         const auto& s = seg(i);
         Span sp{s.startMs, s.endMs};
-        if (!valid(i) || video.lang == Lang::Ja) return sp;
+        if (video.lang == Lang::Ja) return sp;
         const OrigWords* ow = origAbs(i);
         if (!ow || !ow->wide || ow->words.empty()) return sp;
         const size_t need = std::max<size_t>(2, (scoringTokens(s.text, video.lang).size() + 1) / 2);
@@ -1707,8 +1807,10 @@ struct App {
         // 다음 문장의 첫 단어보다 뒤로는 가지 않는다. 같은 단어가 경계에 되풀이될 때("…you read Seneca. Seneca apparently…") 정렬이
         // 뒤쪽 것에 붙어 다음 문장 머리를 끌어오는 것을 막는다
         if (valid(i + 1)) {
-            if (const OrigWords* nx = origAbs(i + 1); nx && nx->wide && !nx->words.empty()) {
-                const int nxStart = nx->words.front().startMs - 100;
+            if (const OrigWords* nx = origAbs(i + 1); nx && nx->wide && !nx->words.empty() && !nx->leadMiss) {
+                const int nextWord = nx->words.front().startMs;
+                // 문장 사이에 쉼이 없을 때 다음 문장의 준비 시간만큼 앞 문장 끝이 잘리지 않게 한다.
+                const int nxStart = nextWord - std::clamp((nextWord - last) / 2, 0, 100);
                 if (nxStart < sp.endMs && nxStart > sp.startMs + 300) sp.endMs = nxStart;
             }
         }
@@ -1746,9 +1848,21 @@ struct App {
 
     void onLoaded(LoadedVideo&& v) {
         stopAll();
+        const int anchorMs = valid(current) && v.id == video.id + kSplitSuffix ? seg(current).startMs : -1;
         video = std::move(v);
+        editingSeg = -1;
+        manualSpans = db.practiceSpans(video.id);
+        manualWords.clear();
         loaded = true;
         current = -1;
+        endQuiz();
+        dictSeg = -1;
+        dictChecked = dictFocus = false;
+        dictBuf[0] = '\0';
+        wordDrag = {};
+        pendingPlay = pendingSeek = false;
+        searchBuf[0] = '\0';
+        focusSearch = false;
         origWordsCache.clear();
         origWordsTried.clear();
         origWordsMissing.clear();
@@ -1759,8 +1873,10 @@ struct App {
         scoreSeg = -1;
         lastProsody = ProsodyView{};
         scoreRecPath.clear();
+        scoreNotice.clear();
         int durMs = (int)(video.peaks.size() / 2) * kPeakBinMs;
         db.upsertVideo(video.id, video.title, durMs, video.lang);
+        if (video.resplit) db.clearSegmentCaches(video.id);
         readings.clear();
         roughReadings.clear();     // 문장 번호로 찾는 캐시라 비우지 않으면 새 영상에서 이전 영상의 단어가 보인다
         readingRequested.clear();
@@ -1771,7 +1887,6 @@ struct App {
                 if (!j.empty()) { JaReading r = JaReading::fromJson(j); if (!r.empty()) readings[i] = r; }
             }
         }
-        if (video.resplit) db.clearSegmentCaches(video.id);  // 문장 번호가 바뀌었으니 해설 · 원음 단어 시각 캐시는 버린다
         db.upsertSegments(video.id, video.segs);
         refreshStats();
         mpv.load(video.videoPath);
@@ -1786,6 +1901,12 @@ struct App {
             scrollToCurrent = true;
             pendingSeg = -1;
             pendingPlay = true;
+        } else if (anchorMs >= 0 && !video.segs.empty()) {
+            // 번호가 바뀌어도 같은 대사 근처에서 계속한다.
+            const auto it = std::lower_bound(video.segs.begin(), video.segs.end(), anchorMs,
+                [](const Segment& s, int ms) { return s.endMs <= ms; });
+            current = std::min((int)(it - video.segs.begin()), (int)video.segs.size() - 1);
+            pendingSeek = scrollToCurrent = true;
         }
     }
 
@@ -1794,6 +1915,7 @@ struct App {
         while (!in.empty() && std::isspace((unsigned char)in.back())) in.pop_back();
         while (!in.empty() && std::isspace((unsigned char)in.front())) in.erase(0, 1);
         if (in.size() >= 2 && in.front() == '"' && in.back() == '"') in = in.substr(1, in.size() - 2);
+        if (isSplitCopy(in) && db.hasVideo(in)) { startLoad(in, db.videoLang(in)); return; }
         if (local::isLocalId(in)) { startLoad(in, db.hasVideo(in) ? db.videoLang(in) : uiLang); return; }
         // 내 PC 의 파일 경로?
         std::error_code ec;
@@ -1811,6 +1933,7 @@ struct App {
     }
 
     void startLoad(const std::string& id, Lang lang) {
+        if (loader.busy) { message = "다른 영상을 불러오는 중입니다"; return; }
         loader.stt = &sttFor(lang);
         // 영어 사전이 준비돼 있으면 붙은 단어를 떼는 데 쓴다 (사전은 시작할 때 한 번 로드되고 그 뒤로는 읽기만 한다)
         if (enReady) loader.isWord = [this](const std::string& w) { return enDict.isKnownWord(w); };
@@ -1836,7 +1959,7 @@ struct App {
         if (registered) {
             // 이미 등록된 영상: 자막을 새로 지정했으면 교체 (학습 기록이 있으면 문장 번호가 어긋나므로 거부)
             if (!sub.empty()) {
-                if (db.countsFor(id).empty()) local::replaceSubtitle(sub, dir);
+                if (!db.hasRecords(id) && !db.hasVideo(id + kSplitSuffix)) local::replaceSubtitle(sub, dir);
                 else message = "이미 학습 기록이 있는 영상이라 자막은 바꾸지 않고 그대로 엽니다";
             }
             sub.clear();
@@ -1853,7 +1976,10 @@ struct App {
     void attachSubtitle(const std::string& subPath) {
         if (!loaded || !local::isLocalId(video.id)) { message = "자막을 적용할 영상 파일을 먼저 여세요 (영상과 자막을 함께 끌어다 놓아도 됩니다)"; return; }
         if (loader.busy) { message = "다른 영상을 불러오는 중입니다"; return; }
-        if (!db.countsFor(video.id).empty()) { message = "이미 학습 기록이 있는 영상이라 자막을 바꿀 수 없습니다 (문장 번호가 어긋납니다)"; return; }
+        if (isSplitCopy(video.id) || db.hasVideo(video.id + kSplitSuffix) || db.hasRecords(video.id)) {
+            message = "학습 기록이나 새 분할본이 있어 자막을 바꿀 수 없습니다";
+            return;
+        }
         local::replaceSubtitle(subPath, video.dir);
         startLoad(video.id, video.lang);
     }
@@ -2069,7 +2195,14 @@ struct App {
 
     void drawSentenceList() {
         ImGui::TextDisabled("%s", video.title.c_str());
-        ImGui::TextDisabled("문장 %d개  |  클릭: 재생  |  ★ 북마크", (int)video.segs.size());
+        ImGui::TextDisabled("문장 %d개  ·  우클릭으로 북마크", (int)video.segs.size());
+        if (video.offerSplit) {
+            ImGui::BeginDisabled(loader.busy || recording() || session.active);
+            if (ImGui::SmallButton("새 분할로 열기")) startLoad(video.id + kSplitSuffix, video.lang);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("원래 영상과 학습 기록은 유지합니다. 새 문장 목록과 연습 기록은 홈의 [새 분할] 영상에 따로 저장됩니다.");
+        }
         if (video.lang == Lang::Ja) {
             bool running; int done, total;
             { std::lock_guard<std::mutex> lock(readingJob.m); running = readingJob.running; done = readingJob.done; total = (int)readingJob.queue.size(); }
@@ -2086,9 +2219,29 @@ struct App {
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("아직 읽기가 없는 %d개 문장마다 AI 를 한 번씩 호출합니다 (토큰이 그만큼 듭니다).\n만든 읽기는 저장되어 다시 호출하지 않습니다.%s", (int)video.segs.size() - (int)readings.size(), llm.ready() ? "" : "\nAI 설정에서 API 키를 먼저 넣으세요.");
             } else ImGui::TextDisabled("읽기 %d/%d", (int)readings.size(), (int)video.segs.size());
         }
+        if (focusSearch) { ImGui::SetKeyboardFocusHere(); focusSearch = false; }
+        ImGui::SetNextItemWidth(-64 * uiScale);
+        const bool enter = ImGui::InputTextWithHint("##find", "문장 검색 (Ctrl+F)", searchBuf, sizeof searchBuf,
+            ImGuiInputTextFlags_EscapeClearsAll | ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+        bool changed = ImGui::IsItemEdited();
+        ImGui::SameLine();
+        if (ImGui::Button("초기화")) { searchBuf[0] = '\0'; changed = true; }
+        const std::string query = lowerAscii(searchBuf);
+        int found = 0;
         ImGui::Separator();
+        ImGui::BeginChild("rows");
+        if (changed) {
+            ImGui::SetScrollY(0);
+            scrollToCurrent = query.empty();
+        }
         for (int i = 0; i < (int)video.segs.size(); ++i) {
             const auto& s = seg(i);
+            const bool rowQuiz = i == quizSeg && !quizRevealed;
+            if (!query.empty()) {
+                if (rowQuiz || ((!showText || lowerAscii(s.text).find(query) == std::string::npos) &&
+                                lowerAscii(koFor(i)).find(query) == std::string::npos)) continue;
+                if (++found == 1 && enter && !recording()) playSegment(i, loopsSetting);
+            }
             ImGui::PushID(i);
             char label[96];
             int c = counts.count(i) ? counts[i] : 0;
@@ -2097,11 +2250,12 @@ struct App {
             if (bestScores.count(i)) extra += (c > 0 ? " · " : "  (") + std::to_string((int)bestScores[i]) + "%";
             if (!extra.empty()) extra += ")";
             if (explained.count(i)) extra += "  해설";
-            snprintf(label, sizeof label, "%s[%d] %s%s", bookmarks.count(i) ? "★ " : "", i, transcript::formatTime(s.startMs).c_str(), extra.c_str());
+            if (manualSpans.count(i)) extra += "  구간 조정";
+            const int when = manualSpans.count(i) ? manualSpans.at(i).startMs : s.startMs;
+            snprintf(label, sizeof label, "%s[%d] %s%s", bookmarks.count(i) ? "★ " : "", i, transcript::formatTime(when).c_str(), extra.c_str());
 
             const float wrap = ImGui::GetContentRegionAvail().x - 8;
             // 학습 문제 진행 중인 문장은 정답이라 통째로, [원문 자막] 을 끄면 원문 · 발음만 숨긴다 (한국어 자막은 그대로)
-            const bool rowQuiz = i == quizSeg && valid(quizSeg) && !quizRevealed;
             const char* rowText = rowQuiz ? "(학습 문제 진행 중 — 정답 공개 전까지 숨김)" : showText ? s.text.c_str() : "(원문 숨김 — 소리만 듣고 따라 말하기)";
             ImVec2 textSize = ImGui::CalcTextSize(rowText, nullptr, false, wrap);
             // 일본어: AI 읽기가 있으면 한국어 발음을 한 줄 더 보여 준다
@@ -2130,6 +2284,8 @@ struct App {
                 dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2 + ImGui::GetTextLineHeight() + textSize.y + pronSize.y), IM_COL32(170, 215, 255, 200), rowKo.c_str(), nullptr, wrap);
             ImGui::PopID();
         }
+        if (!query.empty() && !found) ImGui::TextDisabled("표시 중인 자막에 검색 결과가 없습니다.");
+        ImGui::EndChild();
     }
 
     void drawReviewList(const std::vector<ReviewItem>& items, const char* emptyText) {
@@ -2172,6 +2328,13 @@ struct App {
         ImGui::TextDisabled("[%d] %s", current, seg(current).text.c_str());
         ImGui::Separator();
         if (history.empty()) { ImGui::TextDisabled("아직 연습 기록이 없습니다."); return; }
+        if (std::any_of(history.begin(), history.end(), [](const PracticeHistory& h) { return !h.recordingPath.empty(); })) {
+            ImGui::BeginDisabled(recording() || scoreJob.running || !sttCur().loaded());
+            if (ImGui::Button("최근 녹음 다시 채점")) rescoreLast();
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("아래에 새 점수를 표시하고 기존 기록은 유지합니다. STT 모델이 필요합니다.");
+        }
         // 점수 칸: 없으면 "-", 있으면 85 / 60 기준 색
         auto scoreCell = [](double v, bool percent) {
             if (v < 0) { ImGui::TextDisabled("-"); return; }
@@ -3037,7 +3200,11 @@ struct App {
 
     void drawScoreLine() {
         if (quizHidden()) { ImGui::TextDisabled("문장 학습 문제 진행 중이라 채점 결과를 숨깁니다."); return; }
-        if (scoring) { ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "채점 중..."); return; }
+        if (scoreSeg == current && scoring) { ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "채점 중..."); return; }
+        if (scoreSeg == current && !scoreNotice.empty()) {
+            ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "채점 보류 · %s", scoreNotice.c_str());
+            return;
+        }
         if (!haveScore || scoreSeg != current) {
             if (!sttCur().loaded()) ImGui::TextDisabled("%s STT 모델을 받으면 녹음을 자동으로 채점합니다.", langName(curLang()));
             else ImGui::TextDisabled("쉐도잉 / 따라말하기 후 여기에 채점 결과가 표시됩니다.");
@@ -3046,7 +3213,11 @@ struct App {
         const auto& r = lastScore;
         // [원문 자막] 을 껐으면 점수만 보여 준다 (단어별 표시 · 들린 문장 · 힌트는 원문을 드러낸다)
         drawScoreMarks(r, &lastProsody, showText);
-        if (showText) ImGui::TextDisabled("초록: 맞음  빨강: 빠짐  주황: 다르게 들림(들린 단어)  회색: 추가로 들린 단어  |  들린 문장: %s", r.heard.c_str());
+        if (showText) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("들린 문장  %s", r.heard.c_str());
+            ImGui::PopStyleColor();
+        }
         else ImGui::TextDisabled("원문을 숨긴 상태라 점수만 보여 줍니다. 단어별 결과를 보려면 [원문 자막] 켜기 또는 H");
     }
 
@@ -3054,7 +3225,9 @@ struct App {
     // words 가 거짓이면 점수 줄만 그린다 (원문 숨김 상태)
     void drawScoreMarks(const ScoreResult& r, const ProsodyView* pv = nullptr, bool words = true) {
         auto band = [](float v) { return v >= 85 ? ImVec4(0.4f, 1, 0.5f, 1) : v >= 60 ? ImVec4(1, 0.85f, 0.3f, 1) : ImVec4(1, 0.5f, 0.5f, 1); };
-        ImGui::TextColored(band(r.accuracy), "정확도 %d%% (%d/%d)", (int)r.accuracy, r.matched, r.total);
+        ImGui::TextColored(band(r.accuracy), "정확도 %d%% (%d/%d)", (int)std::lround(r.accuracy), r.matched, r.total + r.extra);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("맞은 단어 %d개 ÷ (원문 %d개 + 추가 %d개) · 일본어는 글자 기준\n음성 인식 결과에 따라 실제로 말한 내용과 다를 수 있습니다.", r.matched, r.total, r.extra);
         if (pv) {
             // 측정한 항목만 같은 줄에 덧붙인다. 측정 못 한 항목은 0 으로 보이지 않고 숨긴다
             const auto& p = pv->result;
@@ -3086,6 +3259,14 @@ struct App {
             if (!p.note.empty()) { ImGui::SameLine(0, 14); ImGui::TextDisabled("(%s)", p.note.c_str()); }
         }
         if (!words) return;
+        if (r.missing || r.wrong || r.extra) {
+            ImGui::TextColored(ImVec4(1, 0.5f, 0.5f, 1), "빠짐 %d", r.missing);
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "다름 %d", r.wrong);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("원문 뒤 괄호 안은 %s입니다.", pv ? "인식된 단어" : "입력한 단어");
+            ImGui::SameLine();
+            ImGui::TextDisabled("추가 %d   ", r.extra);
+        }
         // 단어를 색으로 표시하되 패널 폭에 맞춰 직접 줄바꿈한다
         const float lineRight = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - ImGui::GetStyle().WindowPadding.x;
         const float spacing = ImGui::GetStyle().ItemSpacing.x;
@@ -3182,7 +3363,11 @@ struct App {
                 if (ImGui::MenuItem("이 영상의 연습 기록 삭제 (파일은 유지)")) {
                     db.deleteVideo(v.id);
                     libraryDirty = true;
-                    if (loaded && video.id == v.id) refreshStats();
+                    if (loaded && video.id == v.id) {
+                        manualSpans.clear();
+                        manualWords.clear();
+                        refreshStats();
+                    }
                 }
                 ImGui::EndPopup();
             }
@@ -3244,6 +3429,124 @@ struct App {
         ImGui::EndChild();
     }
 
+    bool canEditSpan() const {
+        return valid(current) && mpv.hasFile() && !recording() && !scoreJob.running && !loader.busy &&
+               !quizHidden() && !video.peaks.empty();
+    }
+
+    void beginSpanEdit() {
+        if (!canEditSpan()) return;
+        const auto& s = seg(current);
+        const int duration = (int)(video.peaks.size() / 2) * kPeakBinMs;
+        editBounds = {std::max(0, s.startMs - 3000), std::min(duration, s.endMs + 3000)};
+        if (editBounds.endMs - editBounds.startMs < 100) {
+            errorPopup = "이 문장은 영상 범위 밖에 있어 구간을 조정할 수 없습니다.";
+            return;
+        }
+        stopAll();
+        editingSeg = current;
+        editError = false;
+        draftSpan = spanOf(current);
+        draftSpan.startMs = std::clamp(draftSpan.startMs, editBounds.startMs, editBounds.endMs - 100);
+        draftSpan.endMs = std::clamp(draftSpan.endMs, draftSpan.startMs + 100, editBounds.endMs);
+    }
+
+    void previewSpan() {
+        stopAll();
+        seekTo(draftSpan.startMs / 1000.0);
+        mpv.setPaused(false);
+        mode = Mode::Preview;
+    }
+
+    bool saveSpan(bool reset) {
+        if (!valid(editingSeg) || editingSeg != current) return false;
+        const bool ok = reset ? db.clearPracticeSpan(video.id, current) : db.setPracticeSpan(video.id, current, draftSpan);
+        if (!ok) { editError = true; return false; }
+        if (reset) manualSpans.erase(current);
+        else manualSpans[current] = draftSpan;
+        manualWords.erase(current);
+        if (scoreSeg == current) {
+            // 이전 구간과 비교한 곡선이나 힌트가 새 파형에 겹치지 않게 한다.
+            haveScore = false;
+            lastProsody = {};
+            scoreNotice.clear();
+        }
+        return true;
+    }
+
+    void drawSpanEditor() {
+        const char* title = "문장 구간 조정";
+        if (editingSeg < 0 && !ImGui::IsPopupOpen(title)) return;
+        if (editingSeg >= 0 && !ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
+        ImGui::SetNextWindowSize(ImVec2(std::min(500 * uiScale, ImGui::GetIO().DisplaySize.x - 20), 0));
+        if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        if (!valid(editingSeg) || editingSeg != current || loader.busy) {
+            if (mode == Mode::Preview) stopAll();
+            editingSeg = -1;
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        if (showText) ImGui::TextWrapped("%s", seg(current).text.c_str());
+        ImGui::TextDisabled("원본 자막 앞뒤 3초 범위  ·  선택 구간 %.2f초", (draftSpan.endMs - draftSpan.startMs) / 1000.0);
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const ImVec2 size(ImGui::GetContentRegionAvail().x, 64 * uiScale);
+        const int spanMs = editBounds.endMs - editBounds.startMs;
+        const size_t begin = editBounds.startMs / kPeakBinMs, end = editBounds.endMs / kPeakBinMs;
+        const float ph = mode == Mode::Preview ? (float)((mpv.timePos() * 1000 - editBounds.startMs) / spanMs) : -1.f;
+        drawWaveform(video.peaks.data() + 2 * begin, end - begin, size, IM_COL32(115, 175, 255, 255), ph);
+        auto xAt = [&](int ms) { return pos.x + size.x * (ms - editBounds.startMs) / spanMs; };
+        auto* dl = ImGui::GetWindowDrawList();
+        const float left = xAt(draftSpan.startMs), right = xAt(draftSpan.endMs);
+        dl->AddRectFilled(pos, ImVec2(left, pos.y + size.y), IM_COL32(0,0,0,160));
+        dl->AddRectFilled(ImVec2(right, pos.y), ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(0,0,0,160));
+        for (float x : {left, right})
+            dl->AddLine(ImVec2(x, pos.y), ImVec2(x, pos.y + size.y), IM_COL32(255,215,80,255), 2 * uiScale);
+
+        auto adjust = [&](const char* label, int& value, int lo, int hi) {
+            ImGui::PushID(label);
+            ImGui::Text("%s   %s", label, transcript::formatTime(value).c_str());
+            ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+            for (int delta : {-500, -100, 100, 500}) {
+                ImGui::SameLine();
+                char text[16];
+                snprintf(text, sizeof text, "%+.1f", delta / 1000.f);
+                ImGui::BeginDisabled((value == lo && delta < 0) || (value == hi && delta > 0));
+                if (ImGui::Button(text, ImVec2(60 * uiScale, 0))) {
+                    if (mode == Mode::Preview) stopAll();
+                    value = std::clamp(value + delta, lo, hi);
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::PopItemFlag();
+            ImGui::PopID();
+        };
+        adjust("시작", draftSpan.startMs, editBounds.startMs, draftSpan.endMs - 100);
+        adjust("끝  ", draftSpan.endMs, draftSpan.startMs + 100, editBounds.endMs);
+        ImGui::Separator();
+        if (ImGui::Button(mode == Mode::Preview ? "미리 듣기 중지" : "미리 듣기") || ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+            if (mode == Mode::Preview) stopAll();
+            else previewSpan();
+        }
+        ImGui::SameLine();
+        bool close = ImGui::Button("저장") && saveSpan(false);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!manualSpans.count(current));
+        if (ImGui::Button("자동으로 되돌리기")) close = saveSpan(true);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("취소") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close = true;
+        if (editError) ImGui::TextColored(ImVec4(1,0.55f,0.45f,1), "구간을 저장하지 못했습니다. 다시 시도해 주세요.");
+        else ImGui::TextDisabled("Space로 미리 듣기  ·  미리 듣기는 연습 기록에 남지 않습니다.");
+        if (close) {
+            stopAll();
+            editingSeg = -1;
+            ImGui::CloseCurrentPopup();
+            seekTo(playStartMs(current) / 1000.0);
+        }
+        ImGui::EndPopup();
+    }
+
     void drawControls(ImVec2 size) {
         ImGui::BeginChild("controls", size, ImGuiChildFlags_Borders);
         const bool can = loaded && mpv.hasFile();
@@ -3276,7 +3579,7 @@ struct App {
         // 1행: 재생 제어
         if (ImGui::Button("이전")) playSegment(std::max(0, current - 1), loopsSetting);
         ImGui::SameLine();
-        if (ImGui::Button(mpv.paused() || mode == Mode::Idle ? "재생" : "정지")) togglePause();
+        if (ImGui::Button(mpv.paused() ? "재생" : "일시정지")) togglePause();
         ImGui::SameLine();
         if (ImGui::Button("다음")) playSegment(std::min((int)video.segs.size() - 1, current + 1), loopsSetting);
         ImGui::SameLine();
@@ -3297,8 +3600,6 @@ struct App {
         ImGui::Checkbox("문장 끝에서 정지", &stopAtEnd);
         ImGui::SameLine();
         ImGui::Checkbox("목록 따라가기", &followList);
-        ImGui::SameLine(0, 24);
-        if (ImGui::Button(valid(current) && bookmarks.count(current) ? "★ 북마크 해제" : "☆ 북마크")) toggleBookmark(current);
 
         // 2행: 연습 모드
         if (ImGui::Button("쉐도잉 (S)")) startShadow(std::max(0, current));
@@ -3341,11 +3642,12 @@ struct App {
             ImGui::SameLine();
             if (dictFocus) { ImGui::SetKeyboardFocusHere(); dictFocus = false; }
             ImGui::SetNextItemWidth(std::max(240.0f * uiScale, ImGui::GetContentRegionAvail().x * 0.55f));
-            if (ImGui::InputTextWithHint("##dict", "들리는 대로 쓰고 Enter — 채점 뒤 S 로 바로 쉐도잉", dictBuf, sizeof dictBuf, ImGuiInputTextFlags_EnterReturnsTrue) && dictBuf[0] != '\0')
-                checkDictation();
+            const bool submit = ImGui::InputTextWithHint("##dict", "들리는 대로 쓰고 Enter — 채점 뒤 S 로 바로 쉐도잉", dictBuf, sizeof dictBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+            if (ImGui::IsItemEdited()) dictChecked = false;
+            if (submit) checkDictation();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("칸에 커서가 있는 동안은 Space · S · R · H 가 글자로 들어갑니다. Enter 를 치거나 칸 밖을 클릭하면 단축키가 다시 살아납니다.");
             ImGui::SameLine();
-            ImGui::BeginDisabled(dictBuf[0] == '\0');
+            ImGui::BeginDisabled(dictChecked || dictBuf[0] == '\0');
             if (ImGui::Button("채점")) checkDictation();
             ImGui::EndDisabled();
             if (dictChecked) {
@@ -3390,6 +3692,15 @@ struct App {
             if (!st.dueAt.empty()) ImGui::TextDisabled("다음 복습 %s  (%d회, 간격 %.1f일)", st.dueAt.substr(0, 16).c_str(), st.reviews, st.intervalDays);
             else ImGui::TextDisabled("아직 복습 등록 안 됨 (연습하면 자동 등록)");
         }
+        if (ImGui::GetItemRectMax().x + 270 * uiScale < ImGui::GetWindowPos().x + ImGui::GetWindowWidth())
+            ImGui::SameLine(0, 24);
+        ImGui::BeginDisabled(!canEditSpan());
+        if (ImGui::Button(manualSpans.count(current) ? "구간 조정 *" : "구간 조정")) beginSpanEdit();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("G · 선택한 문장의 시작과 끝을 조정합니다. 별표는 직접 저장한 구간입니다.");
+        ImGui::SameLine();
+        if (ImGui::Button(valid(current) && bookmarks.count(current) ? "★ 북마크 해제" : "☆ 북마크")) toggleBookmark(current);
         ImGui::EndDisabled();
         ImGui::EndDisabled();
 
@@ -3445,7 +3756,7 @@ struct App {
             if (oE - oS > 100 && uE - uS > 100) { scale = (oE - oS) / (uE - uS); aligned = true; }
         }
         if (aligned) {
-            const auto& s = seg(current);
+            const auto s = spanOf(current);
             const float segDur = (float)(s.endMs - s.startMs);
             // 원음 시간축의 10 ms 칸마다 그 시각에 해당하는 내 녹음 피크를 가져온다
             const size_t nBins = (size_t)std::max(1.0f, segDur / kPeakBinMs), userBins = myRecPeaks.size() / 2;
@@ -3479,7 +3790,14 @@ struct App {
 
     void handleKeys() {
         ImGuiIO& io = ImGui::GetIO();
-        if (io.WantTextInput || showHome || !loaded) return;
+        if (io.WantTextInput || showHome || !loaded || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) return;
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false) && !recording()) {
+            forceTab = Tab::Sentences;
+            focusSearch = true;
+            return;
+        }
+        if (io.KeyCtrl || io.KeyAlt || io.KeySuper) return;
+        if (ImGui::IsKeyPressed(ImGuiKey_G, false) && canEditSpan()) { beginSpanEdit(); return; }
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
             if (recording()) manualStop = true;
             else togglePause();
@@ -3521,9 +3839,10 @@ struct App {
         else if (cmd == "quiz_reveal") quizRevealed = true;
         else if (cmd == "dict" && valid(current)) {  // dict <text>: 아래 패널 받아쓰기 칸에 쓰고 Enter 한 것처럼
             std::string rest; std::getline(ss, rest);
+            if (arg + rest != dictBuf) dictChecked = false;
             snprintf(dictBuf, sizeof dictBuf, "%s", (arg + rest).c_str());
             checkDictation();
-            fprintf(stderr, "[dict] accuracy=%d matched=%d/%d\n", (int)dictScore.accuracy, dictScore.matched, dictScore.total);
+            fprintf(stderr, "[dict] accuracy=%d matched=%d/%d\n", (int)dictScore.accuracy, dictScore.matched, dictScore.total + dictScore.extra);
         }
         else if (cmd == "lang") setUiLang(langFromCode(arg));
         else if (cmd == "dict") startDictLoad(!JaDict::installed());  // 일본어 사전 받기/로드
@@ -3547,23 +3866,14 @@ struct App {
             std::string sel; for (int i = a; i <= b; ++i) { if (i > a) sel += ' '; sel += ws[i]; }
             wordDrag.a = a; wordDrag.b = b; copyText(sel);
         }
-        else if (cmd == "rescore" && valid(current) && sttCur().loaded()) {
-            // 현재 문장의 마지막 녹음을 다시 채점 (마이크 없이 채점 화면 확인용)
-            std::string path = db.lastRecording(video.id, current);
-            if (!path.empty() && fs::exists(path)) {
-                setMyRec(AudioEngine::loadWav(path), path);
-                scoring = true;
-                haveScore = false;
-                lastProsody = ProsodyView{};
-                scoreSeg = current;
-                startScoreJob(0);
-            }
-        }
+        else if (cmd == "rescore") rescoreLast();
+        else if (cmd == "split" && loaded && video.offerSplit) startLoad(video.id + kSplitSuffix, video.lang);
         else if (cmd == "prosody_dump") {  // 억양 · 리듬 · 강세 결과를 stderr 로 (자동 테스트용)
+            if (!scoreNotice.empty()) fprintf(stderr, "[score] %s\n", scoreNotice.c_str());
             const auto& p = lastProsody.result;
             auto sc = [](bool have, float v) { char b[16]; if (!have) return std::string("-"); snprintf(b, sizeof b, "%.0f", v); return std::string(b); };
             fprintf(stderr, "[prosody] haveScore=%d scoring=%d tracks=%d acc=%.1f intonation=%s rhythm=%s%s stress=%s pron=%s speed=%.2f pitchDiff=%.2f words=%d align=%d origFrames=%d userFrames=%d note=%s\n",
-                    (int)haveScore, (int)scoring, (int)lastProsody.have, lastScore.accuracy,
+                    (int)haveScore, (int)scoring, (int)lastProsody.have, haveScore ? lastScore.accuracy : -1.0f,
                     sc(p.haveIntonation, p.intonation).c_str(), sc(p.haveRhythm, p.rhythm).c_str(), p.haveRhythm && p.rhythmSpeedOnly ? "(speedOnly)" : "",
                     sc(p.haveStress, p.stress).c_str(), sc(p.havePron, p.pron).c_str(), p.speedRatio, p.pitchDiffSt, (int)p.words.size(), (int)p.haveAlignment,
                     lastProsody.orig.frames(), lastProsody.user.frames(), p.note.c_str());
@@ -3581,6 +3891,10 @@ struct App {
         runScript();
         update();
         // 복습 항목에서 넘어온 경우 영상이 열린 뒤 재생
+        if (pendingSeek && loaded && mpv.hasFile() && valid(current)) {
+            pendingSeek = false;
+            if (mode == Mode::Idle && mpv.paused()) seekTo(playStartMs(current) / 1000.0);
+        }
         if (pendingPlay && loaded && mpv.hasFile() && valid(current)) {
             pendingPlay = false;
             playSegment(current, loopsSetting);
@@ -3603,9 +3917,9 @@ struct App {
         const Lang sl = curLang();
         { SttLoader& ld = sttLoaderFor(sl); std::lock_guard<std::mutex> lock(ld.m); sttBusy = ld.busy; sttStatus = ld.status; }
 
-        if (showHome) ImGui::BeginDisabled(!loaded);
+        ImGui::BeginDisabled(showHome && !loaded);
         if (ImGui::Button(showHome ? "학습 화면" : "홈")) { if (showHome) showHome = false; else goHome(); }
-        if (showHome) ImGui::EndDisabled();
+        ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::SetNextItemWidth(420 * uiScale);
         const std::string hint = std::string("유튜브 URL / 영상 ID / 내 영상 파일 경로  (새 영상은 ") + langName(uiLang) + " 로 불러옵니다 · 홈에서 변경)";
@@ -3667,6 +3981,7 @@ struct App {
             drawControls(ImVec2(avail.x, bottomH));
         }
 
+        drawSpanEditor();
         drawSettings();
 
         // 알림 팝업
@@ -3910,6 +4225,7 @@ int main(int argc, char** argv) {
     }
 
     app.stopAll();
+    app.collectScore(true);
     app.mpv.shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();

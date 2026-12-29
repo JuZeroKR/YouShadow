@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <sstream>
+#include <unordered_map>
 
 namespace {
 
@@ -12,13 +13,62 @@ struct Tok {
     std::string norm;
 };
 
+// 비교에만 확장형을 쓴다. 화면 표시와 파형의 단어 번호는 원문 기준을 유지한다.
 std::string normalize(const std::string& w) {
-    std::string out;
-    for (unsigned char c : w) {
-        if (std::isalnum(c)) out += (char)std::tolower(c);
+    std::string key;
+    for (size_t i = 0; i < w.size(); ++i) {
+        const unsigned char c = w[i];
+        if (std::isalnum(c)) key += (char)std::tolower(c);
+        else if ((c == '.' || c == ':') && i && i + 1 < w.size() &&
+                 std::isdigit((unsigned char)w[i-1]) && std::isdigit((unsigned char)w[i+1])) key += (char)c;
+        else if (w.compare(i, 3, "’") == 0) { key += '\''; i += 2; }
+        else if (c == '\'' || c == '-') key += (char)c;
     }
-    // 숫자/단어 붙임은 그대로 둔다. 아포스트로피는 제거되어 "i'm" == "im".
-    return out;
+    const auto a = key.find_first_not_of("'-");
+    if (a == std::string::npos) return {};
+    key = key.substr(a, key.find_last_not_of("'-") - a + 1);
+    static const std::unordered_map<std::string, std::string> expanded = {
+        {"i'm","i am"}, {"you're","you are"}, {"we're","we are"}, {"they're","they are"},
+        {"it's","it is"}, {"he's","he is"}, {"she's","she is"}, {"that's","that is"},
+        {"there's","there is"}, {"what's","what is"}, {"let's","let us"},
+        {"i've","i have"}, {"you've","you have"}, {"we've","we have"}, {"they've","they have"},
+        {"i'll","i will"}, {"you'll","you will"}, {"he'll","he will"}, {"she'll","she will"},
+        {"it'll","it will"}, {"we'll","we will"}, {"they'll","they will"},
+        {"can't","can not"}, {"cannot","can not"}, {"won't","will not"},
+        {"don't","do not"}, {"doesn't","does not"}, {"didn't","did not"},
+        {"isn't","is not"}, {"aren't","are not"}, {"wasn't","was not"}, {"weren't","were not"},
+        {"haven't","have not"}, {"hasn't","has not"}, {"hadn't","had not"},
+        {"couldn't","could not"}, {"wouldn't","would not"}, {"shouldn't","should not"},
+        {"mustn't","must not"}, {"could've","could have"}, {"would've","would have"}, {"should've","should have"}
+    };
+    if (auto it = expanded.find(key); it != expanded.end()) return it->second;
+    // Whisper 가 아포스트로피를 빠뜨리기도 한다. were / we're, well / we'll 등은 구별한다.
+    static const std::unordered_map<std::string, std::string> plain = [] {
+        std::unordered_map<std::string, std::string> m;
+        for (const auto& kv : expanded) {
+            std::string k = kv.first;
+            k.erase(std::remove(k.begin(), k.end(), '\''), k.end());
+            if (k != "were" && k != "well" && k != "hell" && k != "shell" && k != "ill" &&
+                k != "its" && k != "lets" && k != "wont" && k != "cant" && k != "whats") m[k] = kv.second;
+        }
+        return m;
+    }();
+    if (auto it = plain.find(key); it != plain.end()) return it->second;
+    if (key == "everyday") return "every day";
+    if (key == "alright") return "all right";
+    if (key.size() <= 2 && (key.size() == 1 || key[0] != '0') && key.find_first_not_of("0123456789") == std::string::npos) {
+        static const char* const small[] = {"zero","one","two","three","four","five","six","seven","eight","nine",
+                                            "ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen"};
+        static const char* const tens[] = {"","","twenty","thirty","forty","fifty","sixty","seventy","eighty","ninety"};
+        int n = std::stoi(key);
+        std::string number = n < 20 ? small[n] : tens[n / 10];
+        if (n >= 20 && n % 10) number += std::string(" ") + small[n % 10];
+        if (w.find('%') != std::string::npos) number += " percent";
+        return number;
+    }
+    key.erase(std::remove(key.begin(), key.end(), '\''), key.end());
+    std::replace(key.begin(), key.end(), '-', ' ');
+    return key;
 }
 
 // 채점에서 무시할 것: 추임새, whisper 의 효과음 표기 "(clicking)" / "[music]"
@@ -32,11 +82,11 @@ std::vector<Tok> tokenize(const std::string& s) {
     std::vector<Tok> toks;
     std::istringstream ss(s);
     std::string w;
-    bool inBracket = false;
+    char close = 0;
     while (ss >> w) {
-        if (!inBracket && (w[0] == '(' || w[0] == '[')) inBracket = true;
-        if (inBracket) {
-            if (w.back() == ')' || w.back() == ']') inBracket = false;
+        if (!close && (w[0] == '(' || w[0] == '[')) close = w[0] == '(' ? ')' : ']';
+        if (close) {
+            if (w.find(close) != std::string::npos) close = 0;
             continue;
         }
         std::string n = normalize(w);
@@ -71,47 +121,77 @@ ScoreResult scoreTranscript(const std::string& reference, const std::string& hyp
     const auto H = lang == Lang::Ja ? tokenizeJa(hypothesis) : tokenize(hypothesis);
     const size_t n = R.size(), m = H.size();
 
-    // 편집 거리 DP (치환/삽입/삭제 비용 1)
-    std::vector<std::vector<int>> dp(n + 1, std::vector<int>(m + 1, 0));
-    for (size_t i = 0; i <= n; ++i) dp[i][0] = (int)i;
-    for (size_t j = 0; j <= m; ++j) dp[0][j] = (int)j;
+    // 편집 횟수가 같으면 실제로 맞은 단어가 더 많은 정렬을 고른다.
+    // 1:2 / 2:1 등은 정규형이 정확히 같은 경우에만 허용한다 (I'm ↔ I am).
+    struct Cell {
+        int edits = 0, hits = 0;
+        int ref = 0, hyp = 0;
+    };
+    std::vector<std::vector<Cell>> dp(n + 1, std::vector<Cell>(m + 1));
+    for (size_t i = 1; i <= n; ++i) dp[i][0] = {(int)i, 0, 1, 0};
+    for (size_t j = 1; j <= m; ++j) dp[0][j] = {(int)j, 0, 0, 1};
     for (size_t i = 1; i <= n; ++i) {
         for (size_t j = 1; j <= m; ++j) {
-            int sub = dp[i - 1][j - 1] + (R[i - 1].norm == H[j - 1].norm ? 0 : 1);
-            dp[i][j] = std::min({sub, dp[i - 1][j] + 1, dp[i][j - 1] + 1});
+            Cell best{(int)(i+j)+1};
+            auto consider = [&](int nr, int nh, bool equal) {
+                const auto& prev = dp[i-nr][j-nh];
+                const int edits = prev.edits + !equal, hits = prev.hits + (equal ? nr : 0);
+                if (edits < best.edits || (edits == best.edits && hits > best.hits)) best = {edits, hits, nr, nh};
+            };
+            consider(1, 1, R[i-1].norm == H[j-1].norm);
+            consider(1, 0, false);
+            consider(0, 1, false);
+            auto phrase = [&](const std::string& one, const std::vector<Tok>& many, size_t end, bool reverse) {
+                if (one.find(' ') == std::string::npos || end < 2) return;
+                std::string joined = many[end-1].norm;
+                for (int k = 2; k <= 4 && (size_t)k <= end && joined.size() < one.size(); ++k) {
+                    joined = many[end-k].norm + " " + joined;
+                    if (joined == one) consider(reverse ? k : 1, reverse ? 1 : k, true);
+                }
+            };
+            phrase(R[i-1].norm, H, j, false);
+            phrase(H[j-1].norm, R, i, true);
+            dp[i][j] = best;
         }
     }
 
-    // 역추적
     ScoreResult r;
     r.total = (int)n;
     r.heard = hypothesis;
-    std::vector<WordMark> rev;
     size_t i = n, j = m;
-    while (i > 0 || j > 0) {
-        if (i > 0 && j > 0) {
-            const bool eq = R[i - 1].norm == H[j - 1].norm;
-            if (dp[i][j] == dp[i - 1][j - 1] + (eq ? 0 : 1)) {
-                WordMark mk;
-                mk.text = R[i - 1].display;
-                if (eq) { mk.kind = WordMark::Match; ++r.matched; }
-                else { mk.kind = WordMark::Wrong; mk.heard = H[j - 1].display; }
-                rev.push_back(mk);
-                --i; --j;
-                continue;
-            }
-        }
-        if (i > 0 && dp[i][j] == dp[i - 1][j] + 1) {
-            rev.push_back({R[i - 1].display, "", WordMark::Missing});
-            --i;
+    while (i || j) {
+        const auto& c = dp[i][j];
+        if (!c.ref) {
+            r.marks.push_back({H[j-1].display, "", WordMark::Extra});
+            ++r.extra;
+        } else if (!c.hyp) {
+            r.marks.push_back({R[i-1].display, "", WordMark::Missing});
+            ++r.missing;
+        } else if (c.hits > dp[i-c.ref][j-c.hyp].hits) {
+            for (int k = 0; k < c.ref; ++k) r.marks.push_back({R[i-1-k].display, "", WordMark::Match});
+            r.matched += c.ref;
         } else {
-            rev.push_back({H[j - 1].display, "", WordMark::Extra});
-            --j;
+            r.marks.push_back({R[i-1].display, H[j-1].display, WordMark::Wrong});
+            ++r.wrong;
         }
+        i -= c.ref;
+        j -= c.hyp;
     }
-    r.marks.assign(rev.rbegin(), rev.rend());
-    r.accuracy = n ? 100.0f * r.matched / (float)n : 0.0f;
+    std::reverse(r.marks.begin(), r.marks.end());
+    r.accuracy = n ? 100.0f * r.matched / (float)(r.total + r.extra) : 0.0f;
     return r;
+}
+
+bool hasScorableAudio(const std::vector<float>& pcm, int sampleRate) {
+    // 10 ms 프레임 중 적어도 6개가 -60 dBFS 이상. 클릭 한 번만으로는 통과하지 않는다.
+    const size_t frame = (size_t)std::max(1, sampleRate / 100);
+    int active = 0;
+    for (size_t a = 0; a + frame <= pcm.size(); a += frame) {
+        double sum = 0;
+        for (size_t i = a; i < a + frame; ++i) sum += pcm[i] * pcm[i];
+        if (sum >= frame * 1e-6 && ++active >= 6) return true;
+    }
+    return false;
 }
 
 std::vector<std::string> scoringTokens(const std::string& text, Lang lang) {
@@ -120,7 +200,7 @@ std::vector<std::string> scoringTokens(const std::string& text, Lang lang) {
     return out;
 }
 
-std::vector<int> alignTokens(const std::string& reference, const std::vector<std::string>& hypTokens, Lang lang) {
+std::vector<int> alignTokens(const std::string& reference, const std::vector<std::string>& hypTokens, Lang lang, bool reliableOnly) {
     const auto R = lang == Lang::Ja ? tokenizeJa(reference) : tokenize(reference);
     std::vector<std::string> H;
     for (const auto& h : hypTokens) {
@@ -157,7 +237,15 @@ std::vector<int> alignTokens(const std::string& reference, const std::vector<std
     size_t i = n, j = m;
     const float eps = 1e-4f;
     while (i > 0 || j > 0) {
-        if (i > 0 && j > 0 && std::fabs(dp[i][j] - (dp[i - 1][j - 1] + subCost(i - 1, j - 1))) < eps) { map[i - 1] = (int)(j - 1); --i; --j; continue; }
+        if (i > 0 && j > 0) {
+            const float cost = subCost(i - 1, j - 1);
+            if (std::fabs(dp[i][j] - (dp[i - 1][j - 1] + cost)) < eps) {
+                // 넓혀 읽은 원음에서 무관한 이웃 대사에 붙은 치환은 시각 보정에 쓰지 않는다.
+                if (!reliableOnly || cost <= 0.55f) map[i - 1] = (int)(j - 1);
+                --i; --j;
+                continue;
+            }
+        }
         if (i > 0 && std::fabs(dp[i][j] - (dp[i - 1][j] + 1.f)) < eps) --i;
         else --j;
     }

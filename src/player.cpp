@@ -146,6 +146,7 @@ int MpvPlayer::getFlag(const char* prop) const {
 
 bool MpvPlayer::paused() const { return getFlag("pause") != 0; }
 bool MpvPlayer::seeking() const { return getFlag("seeking") != 0; }
+bool MpvPlayer::atEnd() const { return getFlag("eof-reached") != 0; }
 double MpvPlayer::timePos() const { return getDouble("time-pos"); }
 double MpvPlayer::duration() const { return getDouble("duration"); }
 

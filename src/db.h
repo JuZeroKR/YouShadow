@@ -8,6 +8,10 @@
 
 struct sqlite3;
 
+struct PracticeSpan {
+    int startMs = 0, endMs = 0;
+};
+
 struct PracticeRow {
     std::string videoId;
     int segIdx = 0;
@@ -95,6 +99,10 @@ public:
     Lang videoLang(const std::string& id) const;          // 등록되지 않은 영상이면 En
     bool hasVideo(const std::string& id) const;
     void upsertSegments(const std::string& id, const std::vector<Segment>& segs);
+    // 원문과 문장 번호는 유지하고 연습할 구간만 별도로 저장한다.
+    std::map<int, PracticeSpan> practiceSpans(const std::string& videoId) const;
+    bool setPracticeSpan(const std::string& videoId, int segIdx, PracticeSpan span);
+    bool clearPracticeSpan(const std::string& videoId, int segIdx);
 
     // 연습 이력
     long long addPractice(const PracticeRow& row);   // rowid 반환
@@ -102,7 +110,7 @@ public:
     // 억양 · 리듬 · 강세 점수. 음수면 NULL (측정 못 함). score(단어 정확도) 는 그대로 둔다.
     void setPracticeProsody(long long id, double intonation, double rhythm, double stress, double pron = -1);
     std::map<int, int> countsFor(const std::string& videoId) const;
-    // 이 영상에 문장 번호에 묶인 학습 기록(연습 · 복습 상태 · 표현)이 하나라도 있는가. 없으면 문장을 다시 나눠도 잃는 것이 없다
+    // 문장 번호에 묶인 연습 · 복습 · 표현 · AI 해설/읽기는 다시 나눌 때 보존한다.
     bool hasRecords(const std::string& videoId) const;
     // 문장을 다시 나눴을 때 문장 번호로 찾는 캐시(문장 · 해설 · 읽기 · 원음 단어 시각)를 비운다
     void clearSegmentCaches(const std::string& videoId);

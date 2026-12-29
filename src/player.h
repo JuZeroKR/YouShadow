@@ -23,6 +23,7 @@ public:
     void setPaused(bool paused);
     bool paused() const;
     bool seeking() const;
+    bool atEnd() const;
     void setSpeed(double speed);
     void setVolume(double percent);  // 0~100
     double timePos() const;
