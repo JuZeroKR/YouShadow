@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS segments(
   PRIMARY KEY(video_id, idx));
 CREATE TABLE IF NOT EXISTS practice_spans(
   video_id TEXT NOT NULL, seg_idx INTEGER NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+  text_override TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(video_id, seg_idx), CHECK(start_ms >= 0 AND end_ms > start_ms));
 CREATE TABLE IF NOT EXISTS practices(
   id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT, seg_idx INTEGER, mode TEXT,
@@ -77,7 +78,8 @@ CREATE TABLE IF NOT EXISTS seg_words(
 //  1: videos.lang (학습 언어, 'en' / 'ja')
 //  2: practices.intonation / rhythm / stress (억양 · 리듬 · 강세 점수, NULL 이면 측정 못 함)
 //  3: practices.pron (발음 · 소리 유사도 점수)
-constexpr int kSchemaVersion = 3;
+//  4: practice_spans.text_override (구간과 함께 교정한 영어 문구)
+constexpr int kSchemaVersion = 4;
 
 // 테이블에 컬럼이 없으면 더한다 (이미 있으면 그대로)
 void addColumnIfMissing(sqlite3* db, const std::string& table, const std::string& column, const std::string& decl) {
@@ -95,9 +97,10 @@ void addColumnIfMissing(sqlite3* db, const std::string& table, const std::string
 }
 
 const char* kReviewSelect =
-    "SELECT s.video_id, COALESCE(v.title, s.video_id), s.seg_idx, COALESCE(g.start_ms, 0), COALESCE(g.text, ''), COALESCE(s.due_at, ''), COALESCE(v.lang, 'en') "
+    "SELECT s.video_id, COALESCE(v.title, s.video_id), s.seg_idx, COALESCE(p.start_ms, g.start_ms, 0), COALESCE(NULLIF(p.text_override,''), g.text, ''), COALESCE(s.due_at, ''), COALESCE(v.lang, 'en') "
     "FROM segment_state s "
     "LEFT JOIN segments g ON g.video_id = s.video_id AND g.idx = s.seg_idx "
+    "LEFT JOIN practice_spans p ON p.video_id = s.video_id AND p.seg_idx = s.seg_idx "
     "LEFT JOIN videos v ON v.id = s.video_id ";
 
 std::vector<ReviewItem> collect(Stmt& st) {
@@ -154,6 +157,7 @@ bool Db::open(const std::string& path, std::string* err) {
             addColumnIfMissing(db_, "practices", "stress", "REAL");
         }
         if (ver < 3) addColumnIfMissing(db_, "practices", "pron", "REAL");
+        if (ver < 4) addColumnIfMissing(db_, "practice_spans", "text_override", "TEXT NOT NULL DEFAULT ''");
         if (ver < kSchemaVersion) exec("PRAGMA user_version=" + std::to_string(kSchemaVersion));
     } catch (const std::exception& e) {
         if (err) *err = e.what();
@@ -193,16 +197,16 @@ void Db::upsertSegments(const std::string& id, const std::vector<Segment>& segs)
 
 std::map<int, PracticeSpan> Db::practiceSpans(const std::string& videoId) const {
     std::map<int, PracticeSpan> out;
-    Stmt st(db_, "SELECT seg_idx, start_ms, end_ms FROM practice_spans WHERE video_id=?");
+    Stmt st(db_, "SELECT seg_idx, start_ms, end_ms, text_override FROM practice_spans WHERE video_id=?");
     st.bind(1, videoId);
-    while (st.step()) out[st.colInt(0)] = {st.colInt(1), st.colInt(2)};
+    while (st.step()) out[st.colInt(0)] = {st.colInt(1), st.colInt(2), st.colText(3)};
     return out;
 }
 
 bool Db::setPracticeSpan(const std::string& videoId, int segIdx, PracticeSpan span) {
     if (segIdx < 0 || span.startMs < 0 || span.endMs <= span.startMs) return false;
-    return Stmt(db_, "INSERT OR REPLACE INTO practice_spans(video_id,seg_idx,start_ms,end_ms) VALUES(?,?,?,?)")
-        .bind(1, videoId).bind(2, segIdx).bind(3, span.startMs).bind(4, span.endMs).run();
+    return Stmt(db_, "INSERT OR REPLACE INTO practice_spans(video_id,seg_idx,start_ms,end_ms,text_override) VALUES(?,?,?,?,?)")
+        .bind(1, videoId).bind(2, segIdx).bind(3, span.startMs).bind(4, span.endMs).bind(5, span.text).run();
 }
 
 bool Db::clearPracticeSpan(const std::string& videoId, int segIdx) {

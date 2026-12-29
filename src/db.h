@@ -10,6 +10,7 @@ struct sqlite3;
 
 struct PracticeSpan {
     int startMs = 0, endMs = 0;
+    std::string text;  // 비어 있으면 원문 사용
 };
 
 struct PracticeRow {

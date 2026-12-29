@@ -551,10 +551,15 @@ struct App {
     // 문장의 실제 재생 구간 (ms). 자막 큐가 실제 말과 어긋난 문장은 whisper 단어 시각으로 잡은 구간
     using Span = PracticeSpan;
     std::map<int, Span> manualSpans;
+    std::map<int, Segment> editedSegments;  // 원래 문장과 segments.json은 수정하지 않는다.
+    std::vector<char> editText;
     std::map<int, std::string> manualWords;  // 수동 구간의 단어 시각은 자동 보정 캐시와 분리
     int editingSeg = -1;
     Span draftSpan, editBounds;
     bool editError = false;
+    bool dragStart = false;
+    bool showDictation = false;
+    bool showList = true;
 
     LoadedVideo video;
     bool loaded = false;
@@ -596,6 +601,7 @@ struct App {
     std::vector<float> myRec;
     std::vector<float> myRecPeaks;
     std::string myRecPath;
+    int myRecSeg = -1;
     bool scrollToCurrent = false;
 
     // 채점 결과 (현재 문장)
@@ -910,7 +916,19 @@ struct App {
 
     // ---- 헬퍼 ----
     bool valid(int i) const { return loaded && i >= 0 && i < (int)video.segs.size(); }
-    const Segment& seg(int i) const { return video.segs[i]; }
+    const Segment& seg(int i) const {
+        auto it = editedSegments.find(i);
+        return it != editedSegments.end() ? it->second : video.segs[i];
+    }
+
+    void applyCaption(int i, const std::string& text) {
+        if (text.empty() || video.lang != Lang::En || i < 0 || i >= (int)video.segs.size()) {
+            editedSegments.erase(i);
+            return;
+        }
+        editedSegments[i] = video.segs[i];
+        editedSegments[i].text = text;
+    }
     bool recording() const { return recorder.active(); }
 
     void seekTo(double sec) {
@@ -1104,6 +1122,7 @@ struct App {
         LlmConfig cfg = llm;
         std::vector<Segment> segs = video.segs;
         std::vector<int> queue = explainJob.queue;
+        for (const auto& edit : editedSegments) segs[edit.first] = edit.second;
         const Lang lang = video.lang;
         explainJob.th = std::thread([this, cfg, segs, queue, lang] {
             for (int i : queue) {
@@ -1153,6 +1172,7 @@ struct App {
     }
 
     void setMyRec(std::vector<float> pcm, std::string path) {
+        myRecSeg = current;
         myRec = std::move(pcm);
         myRecPeaks = AudioEngine::peaksFromPcm(myRec, kPeakBinMs);
         myRecPath = std::move(path);
@@ -1431,7 +1451,7 @@ struct App {
     }
 
     void playMyRecording() {
-        if (myRec.empty() || scoreSeg != current) {
+        if (myRec.empty() || myRecSeg != current) {
             std::string path = valid(current) ? db.lastRecording(video.id, current) : "";
             if (path.empty() || !fs::exists(path)) { message = "이 문장의 녹음이 없습니다"; return; }
             setMyRec(AudioEngine::loadWav(path), path);
@@ -1852,12 +1872,14 @@ struct App {
         video = std::move(v);
         editingSeg = -1;
         manualSpans = db.practiceSpans(video.id);
+        editedSegments.clear();
+        for (const auto& entry : manualSpans) applyCaption(entry.first, entry.second.text);
         manualWords.clear();
         loaded = true;
         current = -1;
         endQuiz();
         dictSeg = -1;
-        dictChecked = dictFocus = false;
+        dictChecked = dictFocus = showDictation = false;
         dictBuf[0] = '\0';
         wordDrag = {};
         pendingPlay = pendingSeek = false;
@@ -1868,6 +1890,7 @@ struct App {
         origWordsMissing.clear();
         myRec.clear();
         myRecPeaks.clear();
+        myRecSeg = -1;
         haveScore = false;
         scoring = false;   // 이전 영상의 채점이 진행 중이어도 새 영상에서는 "채점 중" 을 보이지 않는다 (결과는 pollJobs 가 버린다)
         scoreSeg = -1;
@@ -2021,7 +2044,7 @@ struct App {
     void drawWaveform(const float* peaks, size_t bins, ImVec2 size, ImU32 color, float playhead) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 p = ImGui::GetCursorScreenPos();
-        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), IM_COL32(30, 30, 30, 255));
+        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), IM_COL32(14, 23, 36, 255));
         if (bins > 0) {
             const int cols = (int)size.x;
             const float mid = p.y + size.y / 2;
@@ -2194,8 +2217,9 @@ struct App {
     }
 
     void drawSentenceList() {
-        ImGui::TextDisabled("%s", video.title.c_str());
-        ImGui::TextDisabled("문장 %d개  ·  우클릭으로 북마크", (int)video.segs.size());
+        ImGui::TextUnformatted(video.title.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", video.title.c_str());
+        ImGui::TextDisabled("문장 %d개   ·   우클릭으로 북마크", (int)video.segs.size());
         if (video.offerSplit) {
             ImGui::BeginDisabled(loader.busy || recording() || session.active);
             if (ImGui::SmallButton("새 분할로 열기")) startLoad(video.id + kSplitSuffix, video.lang);
@@ -2250,11 +2274,12 @@ struct App {
             if (bestScores.count(i)) extra += (c > 0 ? " · " : "  (") + std::to_string((int)bestScores[i]) + "%";
             if (!extra.empty()) extra += ")";
             if (explained.count(i)) extra += "  해설";
-            if (manualSpans.count(i)) extra += "  구간 조정";
+            if (editedSegments.count(i)) extra += "  자막 교정";
+            else if (manualSpans.count(i)) extra += "  구간 조정";
             const int when = manualSpans.count(i) ? manualSpans.at(i).startMs : s.startMs;
-            snprintf(label, sizeof label, "%s[%d] %s%s", bookmarks.count(i) ? "★ " : "", i, transcript::formatTime(when).c_str(), extra.c_str());
+            snprintf(label, sizeof label, "%s%d    %s%s", bookmarks.count(i) ? "★ " : "", i + 1, transcript::formatTime(when).c_str(), extra.c_str());
 
-            const float wrap = ImGui::GetContentRegionAvail().x - 8;
+            const float wrap = ImGui::GetContentRegionAvail().x - 22 * uiScale;
             // 학습 문제 진행 중인 문장은 정답이라 통째로, [원문 자막] 을 끄면 원문 · 발음만 숨긴다 (한국어 자막은 그대로)
             const char* rowText = rowQuiz ? "(학습 문제 진행 중 — 정답 공개 전까지 숨김)" : showText ? s.text.c_str() : "(원문 숨김 — 소리만 듣고 따라 말하기)";
             ImVec2 textSize = ImGui::CalcTextSize(rowText, nullptr, false, wrap);
@@ -2264,7 +2289,7 @@ struct App {
             ImVec2 pronSize = rowRead ? ImGui::CalcTextSize(rowRead->pronunciation.c_str(), nullptr, false, wrap) : ImVec2(0, 0);
             const std::string& rowKo = rowQuiz ? std::string() : koFor(i);
             ImVec2 koSize = rowKo.empty() ? ImVec2(0, 0) : ImGui::CalcTextSize(rowKo.c_str(), nullptr, false, wrap);
-            float h = ImGui::GetTextLineHeight() + textSize.y + pronSize.y + koSize.y + 6;
+            float h = ImGui::GetTextLineHeight() + textSize.y + pronSize.y + koSize.y + 17 * uiScale;
             bool selected = (i == current);
             if (ImGui::Selectable("##row", selected, 0, ImVec2(0, h))) playSegment(i, loopsSetting);
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) toggleBookmark(i);
@@ -2273,15 +2298,19 @@ struct App {
             ImVec2 top = ImGui::GetItemRectMin();
             ImFont* font = ImGui::GetFont();
             float fs = ImGui::GetFontSize();
+            if (selected)
+                dl->AddRectFilled(top, ImVec2(top.x + 3 * uiScale, top.y + h), IM_COL32(67,218,187,255));
+            top.x += 7 * uiScale;
+            top.y += 5 * uiScale;
             ImU32 labelCol = bookmarks.count(i) ? IM_COL32(255, 200, 80, 255) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
             dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2), labelCol, label);
-            ImU32 col = selected ? IM_COL32(255, 230, 100, 255) : ImGui::GetColorU32(ImGuiCol_Text);
+            ImU32 col = selected ? IM_COL32(124, 244, 209, 255) : ImGui::GetColorU32(ImGuiCol_Text);
             if (rowQuiz || !showText) col = ImGui::GetColorU32(ImGuiCol_TextDisabled);
             dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2 + ImGui::GetTextLineHeight()), col, rowText, nullptr, wrap);
             if (rowRead)
                 dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2 + ImGui::GetTextLineHeight() + textSize.y), IM_COL32(255, 230, 140, 200), rowRead->pronunciation.c_str(), nullptr, wrap);
             if (!rowKo.empty())
-                dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2 + ImGui::GetTextLineHeight() + textSize.y + pronSize.y), IM_COL32(170, 215, 255, 200), rowKo.c_str(), nullptr, wrap);
+                dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2 + ImGui::GetTextLineHeight() + textSize.y + pronSize.y), IM_COL32(165, 190, 223, 245), rowKo.c_str(), nullptr, wrap);
             ImGui::PopID();
         }
         if (!query.empty() && !found) ImGui::TextDisabled("표시 중인 자막에 검색 결과가 없습니다.");
@@ -2309,7 +2338,7 @@ struct App {
             ImFont* font = ImGui::GetFont();
             float fs = ImGui::GetFontSize();
             char label[96];
-            snprintf(label, sizeof label, "[%d] %s   %s", it.segIdx, transcript::formatTime(it.startMs).c_str(), it.dueAt.substr(0, 16).c_str());
+            snprintf(label, sizeof label, "[%d] %s   %s", it.segIdx + 1, transcript::formatTime(it.startMs).c_str(), it.dueAt.substr(0, 16).c_str());
             dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2), ImGui::GetColorU32(ImGuiCol_TextDisabled), label);
             dl->AddText(font, fs, ImVec2(top.x + 4, top.y + 2 + ImGui::GetTextLineHeight()), ImGui::GetColorU32(ImGuiCol_Text), it.text.c_str(), nullptr, wrap);
             ImGui::PopID();
@@ -2325,7 +2354,7 @@ struct App {
             historySeg = current;
             historyDirty = false;
         }
-        ImGui::TextDisabled("[%d] %s", current, seg(current).text.c_str());
+        ImGui::TextWrapped("[%d] %s", current + 1, seg(current).text.c_str());
         ImGui::Separator();
         if (history.empty()) { ImGui::TextDisabled("아직 연습 기록이 없습니다."); return; }
         if (std::any_of(history.begin(), history.end(), [](const PracticeHistory& h) { return !h.recordingPath.empty(); })) {
@@ -2406,14 +2435,14 @@ struct App {
         if (!valid(quizSeg)) {
             int base = valid(current) ? current : 0;
             char label[64];
-            snprintf(label, sizeof label, "[%d]번 문장으로 시작", base);
+            snprintf(label, sizeof label, "[%d]번 문장으로 시작", base + 1);
             if (ImGui::Button(label)) startQuiz(base, quizKind);
             ImGui::TextDisabled("[문장] 탭에서 문장을 고른 뒤 시작하세요. 시작하면 정답이 공개될 때까지 자막과 원문이 숨겨집니다.");
             return;
         }
 
         const auto& s = seg(quizSeg);
-        ImGui::TextDisabled("[%d] %s  ·  %s", quizSeg, transcript::formatTime(s.startMs).c_str(), quizKind == 0 ? "리스닝" : "영작");
+        ImGui::TextDisabled("[%d] %s  ·  %s", quizSeg + 1, transcript::formatTime(s.startMs).c_str(), quizKind == 0 ? "리스닝" : "영작");
 
         if (quizKind == 0) {
             if (ImGui::Button("다시 듣기")) playSegment(quizSeg, 1);
@@ -2505,7 +2534,7 @@ struct App {
         }
         ImGui::Separator();
         if (!valid(current)) { ImGui::TextDisabled("문장을 선택하세요."); return; }
-        ImGui::TextWrapped("[%d] %s", current, seg(current).text.c_str());
+        ImGui::TextWrapped("[%d] %s", current + 1, seg(current).text.c_str());
         ImGui::Spacing();
         auto it = explanations.find(current);
         if (it == explanations.end()) {
@@ -2860,7 +2889,7 @@ struct App {
         if (!valid(current)) { ImGui::TextDisabled("단어: 문장을 선택하면 단어를 클릭해 발음과 뜻을 보고, 드래그해서 복사할 수 있습니다"); return; }
         const std::string sentence = seg(current).text;
 
-        ImGui::TextDisabled("단어:");
+        ImGui::TextDisabled("발음");
         ImGui::SameLine();
         ImGui::BeginDisabled(!tts.available());
         if (ImGui::Checkbox("천천히", &ttsSlow)) db.setSetting("tts.slow", ttsSlow ? "1" : "0");
@@ -2880,21 +2909,22 @@ struct App {
         }
         {
             bool on = showText;
-            if (ImGui::Checkbox("원문 자막 (H)", &on)) setShowText(on);
+            if (ImGui::Checkbox("원문 H", &on)) setShowText(on);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("끄면 영상 자막 · 문장 목록 · 단어 줄 · 파형의 원문을 모두 숨깁니다.\n소리만 듣고 따라 말하는 연습을 할 수 있습니다. 채점 뒤에도 점수만 보이고 단어별 결과는 숨깁니다. 해설은 그대로 보입니다.");
             ImGui::SameLine();
         }
         if (!video.ko.empty()) {
             bool on = showKo;
-            if (ImGui::Checkbox("한국어 자막 (K)", &on)) setShowKo(on);
+            if (ImGui::Checkbox("한국어 K", &on)) setShowKo(on);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("영상 자막 아래와 문장 목록에 한국어 자막을 보여 줍니다.\n끄면 뜻을 보지 않고 듣고 따라 하는 연습을 할 수 있습니다.");
             ImGui::SameLine();
         }
         if (!showText) {
-            ImGui::TextDisabled("원문을 숨겼습니다. 소리만 듣고 따라 말해 보세요 (다시 보려면 [원문 자막] 켜기 또는 H)");
+            ImGui::TextDisabled("원문 숨김");
             return;
         }
-        ImGui::TextDisabled("단어 클릭: 발음과 뜻  |  드래그: 복사  |  아래 파형 클릭: 그 지점부터 다시 듣기");
+        ImGui::TextDisabled("단어 도움말");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("단어를 누르면 발음과 뜻을 봅니다. 드래그하면 복사합니다.\n파형을 클릭하면 그 지점부터 다시 듣습니다.");
 
         // 영어: 띄어쓰기 단위. 일본어: AI(또는 간이) 토큰 단위, 버튼 아래 줄에 한국어 발음.
         const bool ja = video.lang == Lang::Ja;
@@ -2944,13 +2974,13 @@ struct App {
             if (std::fabs(mp.x - wordDrag.pressPos.x) + std::fabs(mp.y - wordDrag.pressPos.y) > 6.0f * uiScale) wordDrag.dragging = true;
         }
 
-        const float lineRight = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - ImGui::GetStyle().WindowPadding.x;
+        const float lineRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
         const float spacing = ImGui::GetStyle().ItemSpacing.x;
         int clicked = -1;
         for (size_t k = 0; k < words.size(); ++k) {
             ImGui::PushID((int)k);
             float bw = ImGui::CalcTextSize(labels[k].c_str()).x + ImGui::GetStyle().FramePadding.x * 2;
-            if (ImGui::GetItemRectMax().x + spacing + bw <= lineRight) ImGui::SameLine();
+            if (k > 0 && ImGui::GetItemRectMax().x + spacing + bw <= lineRight) ImGui::SameLine();
             bool pressed = twoLine ? ImGui::Button((labels[k] + "##tok").c_str()) : ImGui::SmallButton(words[k].c_str());
             rects[k] = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
             if (!ja && k < pairOf.size() && pairOf[k]) {
@@ -3256,7 +3286,11 @@ struct App {
                                       p.pronByWords ? ("단어별: 맞는 단어 거리 / 엉뚱한 단어 거리 = " + std::to_string((int)std::lround(p.soundDist * 100)) + "% (낮을수록 좋음)").c_str()
                                                     : ("문장 전체 비교, 거리 " + std::to_string((int)std::lround(p.soundDist * 100)) + "/100").c_str());
             }
-            if (!p.note.empty()) { ImGui::SameLine(0, 14); ImGui::TextDisabled("(%s)", p.note.c_str()); }
+            if (!p.note.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::TextWrapped("%s", p.note.c_str());
+                ImGui::PopStyleColor();
+            }
         }
         if (!words) return;
         if (r.missing || r.wrong || r.extra) {
@@ -3268,7 +3302,7 @@ struct App {
             ImGui::TextDisabled("추가 %d   ", r.extra);
         }
         // 단어를 색으로 표시하되 패널 폭에 맞춰 직접 줄바꿈한다
-        const float lineRight = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - ImGui::GetStyle().WindowPadding.x;
+        const float lineRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
         const float spacing = ImGui::GetStyle().ItemSpacing.x;
         for (const auto& mk : r.marks) {
             std::string label;
@@ -3310,7 +3344,7 @@ struct App {
         ImVec2 p = ImGui::GetCursorScreenPos();
         const float labelH = ImGui::GetTextLineHeight() + 4;
         const float chartH = size.y - labelH;
-        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + chartH), IM_COL32(30, 30, 30, 255));
+        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + chartH), IM_COL32(14, 23, 36, 255));
         const float bw = size.x / kDays;
         for (int i = 0; i < kDays; ++i) {
             const auto& [day, c] = bars[i];
@@ -3360,11 +3394,14 @@ struct App {
             if (ImGui::Selectable("##card", isOpen, 0, ImVec2(0, h))) openVideoFromLibrary(v.id);
             if (ImGui::BeginPopupContextItem("ctx")) {
                 ImGui::TextDisabled("%s%s", local::isLocalId(v.id) ? "[내 파일] " : "", v.title.c_str());
-                if (ImGui::MenuItem("이 영상의 연습 기록 삭제 (파일은 유지)")) {
+                if (ImGui::MenuItem("연습 기록과 구간·자막 교정 삭제 (파일은 유지)")) {
                     db.deleteVideo(v.id);
                     libraryDirty = true;
                     if (loaded && video.id == v.id) {
                         manualSpans.clear();
+                        editedSegments.clear();
+                        origWordsCache.clear();
+                        haveScore = dictChecked = false;
                         manualWords.clear();
                         refreshStats();
                     }
@@ -3429,6 +3466,23 @@ struct App {
         ImGui::EndChild();
     }
 
+    // 버튼이 우측 가장자리를 벗어나면 새 줄에서 시작한다.
+    void nextControl(float width) const {
+        const auto& style = ImGui::GetStyle();
+        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width * uiScale <= right)
+            ImGui::SameLine();
+    }
+
+    bool primaryButton(const char* label, float width = 0) const {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.09f,0.44f,0.42f,1));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.12f,0.53f,0.49f,1));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.06f,0.35f,0.34f,1));
+        const bool clicked = ImGui::Button(label, ImVec2(width * uiScale, 0));
+        ImGui::PopStyleColor(3);
+        return clicked;
+    }
+
     bool canEditSpan() const {
         return valid(current) && mpv.hasFile() && !recording() && !scoreJob.running && !loader.busy &&
                !quizHidden() && !video.peaks.empty();
@@ -3446,6 +3500,11 @@ struct App {
         stopAll();
         editingSeg = current;
         editError = false;
+        editText.clear();
+        if (showText && video.lang == Lang::En) {
+            editText.assign(s.text.begin(), s.text.end());
+            editText.resize(s.text.size() + 2048, '\0');
+        }
         draftSpan = spanOf(current);
         draftSpan.startMs = std::clamp(draftSpan.startMs, editBounds.startMs, editBounds.endMs - 100);
         draftSpan.endMs = std::clamp(draftSpan.endMs, draftSpan.startMs + 100, editBounds.endMs);
@@ -3460,10 +3519,23 @@ struct App {
 
     bool saveSpan(bool reset) {
         if (!valid(editingSeg) || editingSeg != current) return false;
+        if (!reset && !editText.empty()) {
+            std::string t(editText.data());
+            const auto first = t.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) return false;
+            t = t.substr(first, t.find_last_not_of(" \t\r\n") - first + 1);
+            for (char& c : t) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            draftSpan.text = t == video.segs[current].text ? "" : t;
+        }
         const bool ok = reset ? db.clearPracticeSpan(video.id, current) : db.setPracticeSpan(video.id, current, draftSpan);
         if (!ok) { editError = true; return false; }
         if (reset) manualSpans.erase(current);
         else manualSpans[current] = draftSpan;
+        applyCaption(current, reset ? "" : draftSpan.text);
+        dictChecked = false;
+        if (quizSeg == current) endQuiz();
+        reviewDirty = true;
+        origWordsCache.erase(current);
         manualWords.erase(current);
         if (scoreSeg == current) {
             // 이전 구간과 비교한 곡선이나 힌트가 새 파형에 겹치지 않게 한다.
@@ -3478,7 +3550,7 @@ struct App {
         const char* title = "문장 구간 조정";
         if (editingSeg < 0 && !ImGui::IsPopupOpen(title)) return;
         if (editingSeg >= 0 && !ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
-        ImGui::SetNextWindowSize(ImVec2(std::min(500 * uiScale, ImGui::GetIO().DisplaySize.x - 20), 0));
+        ImGui::SetNextWindowSize(ImVec2(std::min(660 * uiScale, ImGui::GetIO().DisplaySize.x - 20), 0));
         if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
         if (!valid(editingSeg) || editingSeg != current || loader.busy) {
             if (mode == Mode::Preview) stopAll();
@@ -3487,25 +3559,59 @@ struct App {
             ImGui::EndPopup();
             return;
         }
-        if (showText) ImGui::TextWrapped("%s", seg(current).text.c_str());
-        ImGui::TextDisabled("원본 자막 앞뒤 3초 범위  ·  선택 구간 %.2f초", (draftSpan.endMs - draftSpan.startMs) / 1000.0);
+        bool typing = false, empty = false;
+        if (showText && !editText.empty()) {
+            ImGui::TextDisabled("영어 연습 문장  ·  수정하면 채점에도 적용됩니다.");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputTextMultiline("##practiceText", editText.data(), editText.size(),
+                                      ImVec2(-1, ImGui::GetTextLineHeight() * 2 + ImGui::GetStyle().FramePadding.y * 2));
+            typing = ImGui::IsItemActive();
+            empty = std::string(editText.data()).find_first_not_of(" \t\r\n") == std::string::npos;
+        } else if (showText) ImGui::TextWrapped("%s", seg(current).text.c_str());
+        ImGui::TextDisabled("양쪽 손잡이를 드래그하거나 아래 버튼으로 시간을 조정하세요.");
         const ImVec2 pos = ImGui::GetCursorScreenPos();
-        const ImVec2 size(ImGui::GetContentRegionAvail().x, 64 * uiScale);
+        const ImVec2 size(std::max(1.f, ImGui::GetContentRegionAvail().x), 105 * uiScale);
         const int spanMs = editBounds.endMs - editBounds.startMs;
         const size_t begin = editBounds.startMs / kPeakBinMs, end = editBounds.endMs / kPeakBinMs;
         const float ph = mode == Mode::Preview ? (float)((mpv.timePos() * 1000 - editBounds.startMs) / spanMs) : -1.f;
-        drawWaveform(video.peaks.data() + 2 * begin, end - begin, size, IM_COL32(115, 175, 255, 255), ph);
+        drawWaveform(video.peaks.data() + 2 * begin, end - begin, size, IM_COL32(88, 196, 194, 255), ph);
         auto xAt = [&](int ms) { return pos.x + size.x * (ms - editBounds.startMs) / spanMs; };
+        ImGui::SetCursorScreenPos(pos);
+        ImGui::InvisibleButton("##trimWave", size);
+        const bool dragging = ImGui::IsItemActive();
+        const float mouseX = ImGui::GetMousePos().x;
+        if (ImGui::IsItemHovered() || dragging) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        if (ImGui::IsItemActivated()) {
+            dragStart = mouseX < (xAt(draftSpan.startMs) + xAt(draftSpan.endMs)) * 0.5f;
+            if (mode == Mode::Preview) stopAll();
+        }
+        if (dragging) {
+            const float ratio = std::clamp((mouseX - pos.x) / size.x, 0.f, 1.f);
+            const int ms = editBounds.startMs + (int)std::lround(ratio * spanMs / 10.f) * 10;
+            if (dragStart) draftSpan.startMs = std::clamp(ms, editBounds.startMs, draftSpan.endMs - 100);
+            else draftSpan.endMs = std::clamp(ms, draftSpan.startMs + 100, editBounds.endMs);
+        }
         auto* dl = ImGui::GetWindowDrawList();
         const float left = xAt(draftSpan.startMs), right = xAt(draftSpan.endMs);
         dl->AddRectFilled(pos, ImVec2(left, pos.y + size.y), IM_COL32(0,0,0,160));
         dl->AddRectFilled(ImVec2(right, pos.y), ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(0,0,0,160));
-        for (float x : {left, right})
-            dl->AddLine(ImVec2(x, pos.y), ImVec2(x, pos.y + size.y), IM_COL32(255,215,80,255), 2 * uiScale);
+        for (int side : {0, 1}) {
+            const float x = side == 0 ? left : right;
+            const float handleX = std::clamp(x, pos.x + 5 * uiScale, pos.x + std::max(5 * uiScale, size.x - 5 * uiScale));
+            const float mid = pos.y + size.y * 0.5f;
+            const ImU32 color = dragging && (side == 0) == dragStart ? IM_COL32(255,214,105,255) : IM_COL32(116,245,210,255);
+            dl->AddLine(ImVec2(x, pos.y), ImVec2(x, pos.y + size.y), color, 2 * uiScale);
+            dl->AddRectFilled(ImVec2(handleX-5*uiScale, mid-15*uiScale), ImVec2(handleX+5*uiScale, mid+15*uiScale), color, 4*uiScale);
+            dl->AddLine(ImVec2(handleX,mid-7*uiScale), ImVec2(handleX,mid+7*uiScale), IM_COL32(12,45,54,255), 2*uiScale);
+        }
+        ImGui::TextColored(ImVec4(0.4f,0.9f,0.79f,1), "선택 구간  %.2f초", (draftSpan.endMs - draftSpan.startMs) / 1000.0);
+        ImGui::SameLine(0, 22 * uiScale);
+        ImGui::TextDisabled("원본 자막 앞뒤 3초까지");
 
         auto adjust = [&](const char* label, int& value, int lo, int hi) {
             ImGui::PushID(label);
-            ImGui::Text("%s   %s", label, transcript::formatTime(value).c_str());
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("%s    %02d:%02d.%03d", label, value / 60000, value / 1000 % 60, value % 1000);
             ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
             for (int delta : {-500, -100, 100, 500}) {
                 ImGui::SameLine();
@@ -3524,25 +3630,32 @@ struct App {
         adjust("시작", draftSpan.startMs, editBounds.startMs, draftSpan.endMs - 100);
         adjust("끝  ", draftSpan.endMs, draftSpan.startMs + 100, editBounds.endMs);
         ImGui::Separator();
-        if (ImGui::Button(mode == Mode::Preview ? "미리 듣기 중지" : "미리 듣기") || ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+        if (ImGui::Button(mode == Mode::Preview ? "듣기 중지" : "미리 듣기") || (!typing && ImGui::IsKeyPressed(ImGuiKey_Space, false))) {
             if (mode == Mode::Preview) stopAll();
             else previewSpan();
         }
         ImGui::SameLine();
-        bool close = ImGui::Button("저장") && saveSpan(false);
+        ImGui::BeginDisabled(empty);
+        const bool replay = primaryButton("저장 후 듣기") && saveSpan(false);
+        ImGui::SameLine();
+        bool close = replay || (ImGui::Button("저장") && saveSpan(false));
+        ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!manualSpans.count(current));
-        if (ImGui::Button("자동으로 되돌리기")) close = saveSpan(true);
+        if (ImGui::Button("원래대로")) close = saveSpan(true);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("이 문장의 교정 내용과 직접 지정한 구간을 모두 해제합니다.");
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("취소") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close = true;
-        if (editError) ImGui::TextColored(ImVec4(1,0.55f,0.45f,1), "구간을 저장하지 못했습니다. 다시 시도해 주세요.");
+        if (empty) ImGui::TextColored(ImVec4(1,0.7f,0.4f,1), "연습 문장을 입력하세요.");
+        else if (editError) ImGui::TextColored(ImVec4(1,0.55f,0.45f,1), "구간을 저장하지 못했습니다. 다시 시도해 주세요.");
         else ImGui::TextDisabled("Space로 미리 듣기  ·  미리 듣기는 연습 기록에 남지 않습니다.");
         if (close) {
             stopAll();
             editingSeg = -1;
             ImGui::CloseCurrentPopup();
-            seekTo(playStartMs(current) / 1000.0);
+            if (replay) previewSpan();
+            else seekTo(playStartMs(current) / 1000.0);
         }
         ImGui::EndPopup();
     }
@@ -3574,91 +3687,102 @@ struct App {
             }
         }
 
+        // 왼쪽은 영상과 연습, 오른쪽은 문장 목록. 좁은 창에서도 조작 버튼을 잘라내지 않는다.
         ImGui::BeginDisabled(!can);
-
-        // 1행: 재생 제어
         if (ImGui::Button("이전")) playSegment(std::max(0, current - 1), loopsSetting);
-        ImGui::SameLine();
-        if (ImGui::Button(mpv.paused() ? "재생" : "일시정지")) togglePause();
-        ImGui::SameLine();
+        nextControl(84);
+        if (primaryButton(mpv.paused() ? "재생" : "일시정지", 84)) togglePause();
+        nextControl(50);
         if (ImGui::Button("다음")) playSegment(std::min((int)video.segs.size() - 1, current + 1), loopsSetting);
-        ImGui::SameLine();
+        nextControl(51);
         if (ImGui::Button("다시")) playSegment(std::max(0, current), loopsSetting);
-        ImGui::SameLine(0, 24);
-        ImGui::SetNextItemWidth(90 * uiScale);
-        if (ImGui::InputInt("반복", &loopsSetting)) loopsSetting = std::clamp(loopsSetting, 1, 20);
-        ImGui::SameLine(0, 24);
-        ImGui::SetNextItemWidth(140 * uiScale);
+        nextControl(108);
+        ImGui::BeginDisabled(!canEditSpan());
+        const bool canCorrect = video.lang == Lang::En && showText;
+        if (ImGui::Button(manualSpans.count(current) ? "구간 조정 *" : canCorrect ? "구간·자막 G" : "구간 조정 G")) beginSpanEdit();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("G로 시작과 끝을 조정합니다. 영어 원문이 보이면 문구도 교정할 수 있습니다.\n*는 직접 저장한 구간입니다.");
+        const bool compact = size.x < 740 * uiScale;
+        auto repeats = [&] {
+            ImGui::SetNextItemWidth(100 * uiScale);
+            if (ImGui::InputInt("반복", &loopsSetting)) loopsSetting = std::clamp(loopsSetting, 1, 20);
+        };
+        if (!compact) { nextControl(144); repeats(); }
+        nextControl(137);
+        ImGui::SetNextItemWidth(96 * uiScale);
         if (ImGui::SliderFloat("속도", &speed, 0.5f, 1.5f, "%.2fx")) mpv.setSpeed(speed);
-        ImGui::SameLine(0, 24);
-        ImGui::SetNextItemWidth(120 * uiScale);
-        if (ImGui::SliderInt("영상 음량", &videoVolume, 0, 100, "%d%%")) { mpv.setVolume(videoVolume); db.setSetting("audio.videoVolume", std::to_string(videoVolume)); }
-        ImGui::SameLine(0, 12);
-        ImGui::SetNextItemWidth(120 * uiScale);
-        if (ImGui::SliderInt("내 녹음 음량", &recVolume, 0, 200, "%d%%")) { recPlayer.setGain(recVolume / 100.0f); db.setSetting("audio.recVolume", std::to_string(recVolume)); }
-        ImGui::SameLine(0, 24);
-        ImGui::Checkbox("문장 끝에서 정지", &stopAtEnd);
-        ImGui::SameLine();
-        ImGui::Checkbox("목록 따라가기", &followList);
-
-        // 2행: 연습 모드
-        if (ImGui::Button("쉐도잉 (S)")) startShadow(std::max(0, current));
-        ImGui::SameLine();
-        if (ImGui::Button("따라말하기 (E)")) startEcho(std::max(0, current));
-        ImGui::SameLine();
-        if (ImGui::Button("녹음만 (T)")) startRecordOnly(std::max(0, current));
-        ImGui::SameLine();
-        if (ImGui::Button("내 녹음 듣기")) playMyRecording();
-        ImGui::SameLine();
-        if (ImGui::Button("중지")) stopAll();
-        ImGui::SameLine(0, 24);
-        if (recording()) {
-            if (ImGui::Button("녹음 끝내기 (Space)")) manualStop = true;
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "● REC %.1fs", recorder.recordedMs() / 1000.0);
-            ImGui::SameLine();
-            ImGui::ProgressBar(std::min(1.0f, recorder.level() * 3.0f), ImVec2(120 * uiScale, 0), "");
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", speechDetected ? "음성 감지됨" : "음성 대기");
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.6f, 0.9f, 1, 1), "%s", modeLabel(mode));
-        } else {
+        nextControl(84);
+        if (ImGui::Button("재생 설정")) ImGui::OpenPopup("playOptions");
+        if (ImGui::BeginPopup("playOptions")) {
+            ImGui::TextDisabled("소리와 재생");
+            if (compact) repeats();
+            ImGui::PushItemWidth(150 * uiScale);
+            if (ImGui::SliderInt("영상 음량", &videoVolume, 0, 100, "%d%%")) { mpv.setVolume(videoVolume); db.setSetting("audio.videoVolume", std::to_string(videoVolume)); }
+            if (ImGui::SliderInt("내 녹음 음량", &recVolume, 0, 200, "%d%%")) { recPlayer.setGain(recVolume / 100.0f); db.setSetting("audio.recVolume", std::to_string(recVolume)); }
+            ImGui::Checkbox("문장 끝에서 정지", &stopAtEnd);
+            ImGui::Checkbox("목록 따라가기", &followList);
+            ImGui::Separator();
+            ImGui::TextDisabled("녹음과 파형");
             ImGui::Checkbox("무음 감지 자동 종료", &autoStop);
-            ImGui::SameLine();
+            ImGui::BeginDisabled(!autoStop);
+            ImGui::SliderFloat("무음 길이", &silenceSec, 0.5f, 3.0f, "%.1f초");
+            ImGui::EndDisabled();
             if (ImGui::Checkbox("파형 맞추기", &alignWave)) db.setSetting("wave.align", alignWave ? "1" : "0");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("채점 뒤 내 녹음 파형과 음높이 곡선을 원음의 시간축에 맞춰 보여 줍니다.\n늦게 시작하거나 느리게 말해도 같은 단어가 위아래로 나란히 놓여 비교하기 쉽습니다.");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(120 * uiScale);
-            ImGui::SliderFloat("##silence", &silenceSec, 0.5f, 3.0f, "%.1f초 무음");
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.6f, 0.9f, 1, 1), "%s", modeLabel(mode));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("채점 후 내 목소리를 원음의 시간축에 맞춰 표시합니다.");
+            ImGui::PopItemWidth();
+            ImGui::EndPopup();
+        }
+        if (recording()) {
+            if (primaryButton("녹음 끝내기  Space")) manualStop = true;
+            nextControl(92);
+            ImGui::TextColored(ImVec4(1, 0.45f, 0.40f, 1), "● REC %.1fs", recorder.recordedMs() / 1000.0);
+            nextControl(110);
+            ImGui::ProgressBar(std::min(1.0f, recorder.level() * 3.0f), ImVec2(106 * uiScale, 0), "");
+            nextControl(100);
+            ImGui::TextDisabled("%s", speechDetected ? "음성 감지됨" : "음성 대기");
+        } else {
+            if (primaryButton("쉐도잉  S")) startShadow(std::max(0, current));
+            nextControl(105);
+            if (ImGui::Button("따라말하기  E")) startEcho(std::max(0, current));
+            nextControl(65);
+            if (ImGui::Button("녹음  T")) startRecordOnly(std::max(0, current));
+            nextControl(108);
+            if (ImGui::Button("내 녹음 듣기")) playMyRecording();
+            nextControl(51);
+            if (ImGui::Button("중지")) stopAll();
+            nextControl(95);
+            if (ImGui::Button(showDictation ? "받아쓰기 닫기" : "받아쓰기  D")) {
+                showDictation = !showDictation;
+                dictFocus = showDictation;
+            }
+            if (mode != Mode::Idle) {
+                nextControl(119);
+                ImGui::TextColored(ImVec4(0.33f, 0.87f, 0.80f, 1), "%s", modeLabel(mode));
+            }
         }
         ImGui::EndDisabled();
 
-        // 2.5행: 받아쓰기 — 자막을 숨기고(H) 듣고 들리는 대로 친 뒤 Enter. 정답과 채점은 이 줄에만 보이고 나머지는 숨긴 그대로
-        if (loaded && valid(current)) {
+        // 받아쓰기
+        if (showDictation && loaded && valid(current)) {
             if (dictSeg != current) { dictSeg = current; dictBuf[0] = '\0'; dictChecked = false; }
-            ImGui::TextDisabled("받아쓰기 (D)");
-            ImGui::SameLine();
             if (dictFocus) { ImGui::SetKeyboardFocusHere(); dictFocus = false; }
-            ImGui::SetNextItemWidth(std::max(240.0f * uiScale, ImGui::GetContentRegionAvail().x * 0.55f));
-            const bool submit = ImGui::InputTextWithHint("##dict", "들리는 대로 쓰고 Enter — 채점 뒤 S 로 바로 쉐도잉", dictBuf, sizeof dictBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SetNextItemWidth(-138.0f * uiScale);
+            const bool submit = ImGui::InputTextWithHint("##dict", "들은 문장을 입력하고 Enter", dictBuf, sizeof dictBuf, ImGuiInputTextFlags_EnterReturnsTrue);
             if (ImGui::IsItemEdited()) dictChecked = false;
             if (submit) checkDictation();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("칸에 커서가 있는 동안은 Space · S · R · H 가 글자로 들어갑니다. Enter 를 치거나 칸 밖을 클릭하면 단축키가 다시 살아납니다.");
             ImGui::SameLine();
             ImGui::BeginDisabled(dictChecked || dictBuf[0] == '\0');
             if (ImGui::Button("채점")) checkDictation();
             ImGui::EndDisabled();
             if (dictChecked) {
                 ImGui::SameLine();
-                if (ImGui::SmallButton("지우기")) { dictBuf[0] = '\0'; dictChecked = false; }
-                ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "정답:");
-                ImGui::SameLine();
-                ImGui::TextWrapped("%s", seg(current).text.c_str());
+                if (ImGui::Button("지우기")) { dictBuf[0] = '\0'; dictChecked = false; dictFocus = true; }
+                ImGui::TextWrapped("정답  %s", seg(current).text.c_str());
                 drawScoreMarks(dictScore);
             }
         }
+
 
         // 3행: 시크바
         double dur = mpv.duration();
@@ -3672,41 +3796,34 @@ struct App {
             mpv.setPaused(false);
         }
 
-        // 4행: 단어 발음 (클릭하면 읽어 준다)
         drawWordRow();
-
-        // 5행: 채점 결과 + 난이도 평가
         ImGui::BeginDisabled(!can);
-        drawScoreLine();
-        ImGui::BeginDisabled(!valid(current));
-        ImGui::TextDisabled("이 문장은:");
-        ImGui::SameLine();
-        if (ImGui::Button("어려움")) rateCurrent(Db::Hard);
-        ImGui::SameLine();
-        if (ImGui::Button("보통")) rateCurrent(Db::Good);
-        ImGui::SameLine();
-        if (ImGui::Button("쉬움")) rateCurrent(Db::Easy);
+        if (scoreSeg == current && (scoring || haveScore || !scoreNotice.empty())) drawScoreLine();
         if (valid(current)) {
+            ImGui::TextDisabled("복습");
             ImGui::SameLine();
-            SegmentState st = db.state(video.id, current);
-            if (!st.dueAt.empty()) ImGui::TextDisabled("다음 복습 %s  (%d회, 간격 %.1f일)", st.dueAt.substr(0, 16).c_str(), st.reviews, st.intervalDays);
-            else ImGui::TextDisabled("아직 복습 등록 안 됨 (연습하면 자동 등록)");
+            if (ImGui::SmallButton("어려움")) rateCurrent(Db::Hard);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("보통")) rateCurrent(Db::Good);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("쉬움")) rateCurrent(Db::Easy);
+            nextControl(130);
+            if (ImGui::SmallButton(bookmarks.count(current) ? "★ 북마크 해제" : "☆ 북마크")) toggleBookmark(current);
+            const SegmentState st = db.state(video.id, current);
+            if (!st.dueAt.empty()) {
+                nextControl(226);
+                std::string due = st.dueAt.substr(0, 16);
+                if (due.size() > 10 && due[10] == 'T') due[10] = ' ';
+                ImGui::TextDisabled("다음 복습  %s", due.c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("복습 %d회 · 간격 %.1f일", st.reviews, st.intervalDays);
+            }
         }
-        if (ImGui::GetItemRectMax().x + 270 * uiScale < ImGui::GetWindowPos().x + ImGui::GetWindowWidth())
-            ImGui::SameLine(0, 24);
-        ImGui::BeginDisabled(!canEditSpan());
-        if (ImGui::Button(manualSpans.count(current) ? "구간 조정 *" : "구간 조정")) beginSpanEdit();
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("G · 선택한 문장의 시작과 끝을 조정합니다. 별표는 직접 저장한 구간입니다.");
-        ImGui::SameLine();
-        if (ImGui::Button(valid(current) && bookmarks.count(current) ? "★ 북마크 해제" : "☆ 북마크")) toggleBookmark(current);
-        ImGui::EndDisabled();
         ImGui::EndDisabled();
 
         // 6행: 파형 (원본 문장 / 내 녹음). 채점이 끝나면 그 위에 음높이 곡선과 단어 눈금을 겹친다
         float w = ImGui::GetContentRegionAvail().x;
-        float h = std::max(24.0f, (ImGui::GetContentRegionAvail().y - 8) / 2);
+        const bool showRecording = current == myRecSeg && !myRecPeaks.empty();
+        const float h = std::max(44.0f * uiScale, (ImGui::GetContentRegionAvail().y - 8 * uiScale) / (showRecording ? 2 : 1));
         const size_t totalBins = video.peaks.size() / 2;
         const bool curves = haveScore && scoreSeg == current && !scoring && !quizHidden() && lastProsody.have && valid(current);
         if (valid(current)) {
@@ -3740,6 +3857,7 @@ struct App {
         } else {
             drawWaveform(nullptr, 0, ImVec2(w, h), 0, -1.0f);
         }
+        if (!showRecording) { ImGui::EndChild(); return; }
         const float recDur = (float)AudioEngine::durationMs(myRec);
         const bool mine = curves && !myRec.empty() && myRecPath == scoreRecPath;
         const ImVec2 rectPos2 = ImGui::GetCursorScreenPos();
@@ -3792,6 +3910,7 @@ struct App {
         ImGuiIO& io = ImGui::GetIO();
         if (io.WantTextInput || showHome || !loaded || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) return;
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false) && !recording()) {
+            showList = true;
             forceTab = Tab::Sentences;
             focusSearch = true;
             return;
@@ -3811,7 +3930,7 @@ struct App {
         if (ImGui::IsKeyPressed(ImGuiKey_B, false) && valid(current)) toggleBookmark(current);
         if (ImGui::IsKeyPressed(ImGuiKey_K, false) && !video.ko.empty()) setShowKo(!showKo);
         if (ImGui::IsKeyPressed(ImGuiKey_H, false)) setShowText(!showText);
-        if (ImGui::IsKeyPressed(ImGuiKey_D, false) && valid(current)) dictFocus = true;  // 받아쓰기 칸으로
+        if (ImGui::IsKeyPressed(ImGuiKey_D, false) && valid(current)) dictFocus = showDictation = true;  // 받아쓰기 칸으로
         if (ImGui::IsKeyPressed(ImGuiKey_P, false) && loaded && video.lang == Lang::Ja) { showPron = !showPron; db.setSetting("ja.showPron", showPron ? "1" : "0"); }
     }
 
@@ -3839,6 +3958,7 @@ struct App {
         else if (cmd == "quiz_reveal") quizRevealed = true;
         else if (cmd == "dict" && valid(current)) {  // dict <text>: 아래 패널 받아쓰기 칸에 쓰고 Enter 한 것처럼
             std::string rest; std::getline(ss, rest);
+            showDictation = true;
             if (arg + rest != dictBuf) dictChecked = false;
             snprintf(dictBuf, sizeof dictBuf, "%s", (arg + rest).c_str());
             checkDictation();
@@ -3921,8 +4041,13 @@ struct App {
         if (ImGui::Button(showHome ? "학습 화면" : "홈")) { if (showHome) showHome = false; else goHome(); }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(420 * uiScale);
-        const std::string hint = std::string("유튜브 URL / 영상 ID / 내 영상 파일 경로  (새 영상은 ") + langName(uiLang) + " 로 불러옵니다 · 홈에서 변경)";
+        if (loaded && !showHome) {
+            if (ImGui::Button(showList ? "목록 접기" : "문장 목록")) showList = !showList;
+            ImGui::SameLine();
+        }
+        const float urlWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.28f, 144 * uiScale, 420 * uiScale);
+        ImGui::SetNextItemWidth(urlWidth);
+        const std::string hint = std::string("유튜브 링크 또는 파일 경로  ·  ") + langName(uiLang);
         bool enter = ImGui::InputTextWithHint("##url", hint.c_str(), urlBuf, sizeof urlBuf, ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         ImGui::BeginDisabled(busy);
@@ -3934,17 +4059,17 @@ struct App {
 #endif
         ImGui::EndDisabled();
         ImGui::SameLine(0, 16);
-        if (ImGui::Button(llm.ready() ? "AI 설정" : "AI 설정 (키 없음)")) showSettings = true;
+        if (ImGui::Button("AI 설정")) showSettings = true;
         ImGui::SameLine(0, 16);
         if (!sttFor(sl).loaded()) {
             if (sttBusy) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "%s", sttStatus.c_str());
             else {
                 char b[128];
-                snprintf(b, sizeof b, "%s STT 모델 받기 (%dMB, 채점/자막 생성용)", langName(sl), Stt::modelSizeMB(sl));
+                snprintf(b, sizeof b, "%s 채점 모델 받기 (%dMB)", langName(sl), Stt::modelSizeMB(sl));
                 if (ImGui::Button(b)) sttLoaderFor(sl).start(&sttFor(sl), true, sl);
             }
         } else {
-            ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "%s STT 준비됨", langName(sl));
+            ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1), "%s 채점 준비됨", langName(sl));
         }
         if (sl == Lang::Ja) {
             ImGui::SameLine(0, 16);
@@ -3964,7 +4089,7 @@ struct App {
             const bool info = message.rfind("복사됨", 0) == 0 || message.rfind("표현 노트에 저장", 0) == 0 || message.rfind("일본어 사전 준비 완료", 0) == 0;
             ImGui::TextColored(info ? ImVec4(0.5f, 0.9f, 0.5f, 1) : ImVec4(1, 0.4f, 0.4f, 1), "%s", message.c_str());
         }
-        else if (loaded) ImGui::TextDisabled("%s", video.title.c_str());
+        else if (loaded && !showHome && valid(current)) ImGui::TextDisabled("현재 문장  %d / %d", current + 1, (int)video.segs.size());
         else ImGui::TextDisabled(" ");  // SameLine 뒤에 항목이 없으면 다음 줄이 옆으로 붙는다
 
         // 본문 레이아웃
@@ -3973,12 +4098,19 @@ struct App {
             mpv.render(0, 0);  // 이벤트 큐만 비운다 (FILE_LOADED 감지)
             drawHome(avail);
         } else {
-            const float rightW = std::clamp(avail.x * 0.34f, 280.0f * uiScale, 520.0f * uiScale);
-            const float bottomH = 360.0f * uiScale;  // 파형 두 줄에 음높이 곡선과 단어 눈금이 들어갈 높이
-            drawVideoPanel(ImVec2(avail.x - rightW - 8, avail.y - bottomH - 8));
-            ImGui::SameLine();
-            drawRightPanel(ImVec2(rightW, avail.y - bottomH - 8));
-            drawControls(ImVec2(avail.x, bottomH));
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            const float rightW = showList ? std::min(avail.x * 0.40f, std::clamp(avail.x * 0.335f, 335.0f * uiScale, 540.0f * uiScale)) : 0;
+            const float leftW = showList ? avail.x - rightW - gap : avail.x;
+            const float extra = (showDictation ? 34.f : 0.f) + (haveScore && scoreSeg == current ? 82.f : 0.f);
+            const float bottomH = std::min(avail.y * 0.55f, (286.f + extra) * uiScale);
+            ImGui::BeginGroup();
+            drawVideoPanel(ImVec2(leftW, std::max(1.f, avail.y - bottomH - ImGui::GetStyle().ItemSpacing.y)));
+            drawControls(ImVec2(leftW, bottomH));
+            ImGui::EndGroup();
+            if (showList) {
+                ImGui::SameLine();
+                drawRightPanel(ImVec2(rightW, avail.y));
+            }
         }
 
         drawSpanEditor();
@@ -4129,7 +4261,31 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     ImGui::StyleColorsDark();
-    ImGui::GetStyle().FrameRounding = 4.0f;
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.FrameRounding = 5;
+    style.ChildRounding = 7;
+    style.PopupRounding = 8;
+    style.GrabRounding = 5;
+    style.FramePadding = ImVec2(7, 5);
+    style.ItemSpacing = ImVec2(7, 6);
+    auto& colors = style.Colors;
+    colors[ImGuiCol_WindowBg] = ImVec4(0.050f,0.065f,0.10f,1);
+    colors[ImGuiCol_ChildBg] = ImVec4(0.073f,0.094f,0.137f,1);
+    colors[ImGuiCol_PopupBg] = ImVec4(0.086f,0.11f,0.155f,1);
+    colors[ImGuiCol_Text] = ImVec4(0.92f,0.95f,1,1);
+    colors[ImGuiCol_TextDisabled] = ImVec4(0.63f,0.70f,0.8f,1);
+    colors[ImGuiCol_FrameBg] = ImVec4(0.113f,0.15f,0.21f,1);
+    colors[ImGuiCol_Border] = colors[ImGuiCol_Separator] = ImVec4(0.16f,0.215f,0.29f,1);
+    colors[ImGuiCol_Button] = ImVec4(0.15f,0.204f,0.29f,1);
+    colors[ImGuiCol_ButtonHovered] = colors[ImGuiCol_FrameBgHovered] = ImVec4(0.22f,0.32f,0.45f,1);
+    colors[ImGuiCol_ButtonActive] = colors[ImGuiCol_FrameBgActive] = ImVec4(0.10f,0.36f,0.40f,1);
+    colors[ImGuiCol_Tab] = colors[ImGuiCol_TitleBg] = colors[ImGuiCol_TitleBgActive] = colors[ImGuiCol_FrameBg];
+    colors[ImGuiCol_Header] = ImVec4(0.075f,0.225f,0.255f,1);
+    colors[ImGuiCol_TabSelected] = colors[ImGuiCol_HeaderActive] = ImVec4(0.10f,0.34f,0.34f,1);
+    colors[ImGuiCol_HeaderHovered] = colors[ImGuiCol_TabHovered] = ImVec4(0.14f,0.265f,0.344f,1);
+    colors[ImGuiCol_TabSelectedOverline] = colors[ImGuiCol_CheckMark] = ImVec4(0.32f,0.9f,0.77f,1);
+    colors[ImGuiCol_SliderGrab] = ImVec4(0.22f,0.65f,0.61f,1);
+    colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.018f,0.026f,0.052f,0.72f);
     float scaleX = 1.0f, scaleY = 1.0f;
     glfwGetWindowContentScale(window, &scaleX, &scaleY);
 #ifdef __APPLE__

@@ -35,7 +35,9 @@ Paste a link and it downloads the video with English subtitles, splits them into
 - **Sentence splitting** considers punctuation, pauses and speaker changes. Long English passages are divided into groups of up to 40 words using clause boundaries, duration and the lengths on both sides. Words sharing a caption timestamp receive estimated times based on character count. Japanese uses 。！？ and character count.
   - Older videos with available subtitles and no study records update on reopening. If a video has history or bookmarks, use [새 분할로 열기] in the [문장] tab to create a separate library entry with its own progress. The original entry keeps its recordings and history. Both entries share the media.
   - Use Ctrl+F to search visible original or Korean captions. Enter plays the first match and [초기화] clears the search.
-  - Press G to adjust the start and end of a sentence in steps of 0.1 or 0.5 seconds within three seconds of the original clip. Press Space to preview without logging a practice session. Save to apply the new range to sentence playback, recording practice and sound comparison. [자동으로 되돌리기] restores automatic timing.
+  - Press G to drag the waveform handles or use the 0.1 and 0.5 second buttons within three seconds of the original clip. Preview or use [저장 후 듣기] to save and listen without logging a practice session.
+  - With English captions visible, edit typos and word spacing in the same window. Corrections apply to scoring, dictation and review. Source files and previous scores stay intact. [원래대로] resets both text and timing for this sentence.
+  - [목록 접기] hides the sidebar. Ctrl+F brings it back and focuses search. [재생 설정] groups volume, auto-stop, silence detection and waveform alignment. In narrow windows it also contains the repeat count.
 - **Playback**: video via libmpv. Click a sentence to play it, loop, 0.5x–1.5x speed (pitch preserved), current sentence highlighted during free playback
 - **Practice modes**
   - Shadowing: speak along with the original (recording continues until you finish, even after the clip ends)
@@ -166,7 +168,7 @@ When run from the repo root (dev mode) it uses `data/` and `models/`; otherwise 
 |---|---|
 | Space | play / pause; while recording, stop the recording |
 | Ctrl+F | search visible captions and use Enter to play the first match |
-| G | adjust the current sentence and use Space to preview |
+| G | adjust timing and correct English captions. Space previews when the text field is inactive |
 | ← / → | previous / next sentence |
 | R | replay current sentence |
 | S | shadowing |

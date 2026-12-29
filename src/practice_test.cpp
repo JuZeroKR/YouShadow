@@ -68,6 +68,16 @@ void testRecordProtection() {
     db.setPracticeSpan("empty", 0, {0, 1420});
     db.deleteVideo("empty");
     check(db.practiceSpans("empty").empty(), "remove overrides with video");
+    db.upsertVideo("caption", "Test", 1500);
+    db.upsertSegments("caption", {{0,0,1500,"Callme."}});
+    db.setBookmark("caption", 0, true);
+    check(db.setPracticeSpan("caption", 0, {80, 1300, "Call me."}) &&
+          db.practiceSpans("caption").at(0).text == "Call me.", "caption correction");
+    const auto edited = db.bookmarks();
+    check(edited.size() == 1 && edited[0].text == "Call me." && edited[0].startMs == 80, "review uses corrected text and timing");
+    db.clearPracticeSpan("caption", 0);
+    const auto restored = db.bookmarks();
+    check(restored.size() == 1 && restored[0].text == "Callme." && restored[0].startMs == 0, "restore original caption");
     db.setBookmark("saved", 0, true);
     db.setExplanation("explained", 0, "{}");
     db.setReading("read", 0, "{}");
