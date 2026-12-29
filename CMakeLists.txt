@@ -173,14 +173,20 @@ if(WIN32)
 else()
     # macOS: libmpv 는 Homebrew (brew install mpv)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
+    # mpv.pc 를 읽어도 링크 옵션에서 -lmpv 가 빠지는 환경이 있다.
+    # 헤더와 라이브러리를 직접 찾아 둘 중 하나라도 없으면 구성 단계에서 알린다.
+    pkg_check_modules(MPV REQUIRED mpv)
+    find_path(YS_MPV_INCLUDE_DIR NAMES mpv/client.h HINTS ${MPV_INCLUDE_DIRS} "${MPV_INCLUDEDIR}" REQUIRED)
+    find_library(YS_MPV_LIBRARY NAMES mpv HINTS ${MPV_LIBRARY_DIRS} "${MPV_LIBDIR}" REQUIRED)
+    message(STATUS "YouShadow libmpv: ${YS_MPV_LIBRARY}")
     add_executable(youshadow-gui
         src/gui_main.cpp
         src/player.cpp
     )
+    target_include_directories(youshadow-gui PRIVATE "${YS_MPV_INCLUDE_DIR}")
     target_link_libraries(youshadow-gui PRIVATE
         ys_core imgui
-        PkgConfig::MPV
+        "${YS_MPV_LIBRARY}"
         "-framework OpenGL"
     )
 endif()
