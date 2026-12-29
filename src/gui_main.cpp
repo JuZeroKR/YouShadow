@@ -36,6 +36,7 @@
 
 #include "audio.h"
 #include "db.h"
+#include "drill.h"
 #include "endict.h"
 #include "jadict.h"
 #include "llm.h"
@@ -424,11 +425,12 @@ struct OrigWordsJob {
 
 // ---------------- 앱 상태 ----------------
 
-enum class Mode { Idle, Segment, Shadow, ShadowTail, EchoListen, EchoRecord, EchoCompareOrig, EchoCompareMine, Record, MyRec, Preview };
+enum class Mode { Idle, Segment, Shadow, ShadowTail, EchoListen, EchoRecord, EchoCompareOrig, EchoCompareMine, Record, MyRec, Preview, Drill };
 enum class Tab { None, Sentences, Quiz, Review, Bookmarks, History, Explain, Cards };
 
 const char* modeLabel(Mode m) {
     switch (m) {
+        case Mode::Drill: return "발음 연습";
         case Mode::Preview: return "구간 미리 듣기";
         case Mode::Segment: return "문장 재생 중";
         case Mode::Shadow: return "쉐도잉: 원본과 함께 말하세요";
@@ -577,6 +579,13 @@ struct App {
     int loopsLeft = 0;
     int loopStartMs = -1;  // 반복할 때 되돌아갈 시각 (파형을 클릭해 중간부터 들을 때 그 지점, 아니면 문장 시작)
     float speed = 1.0f;
+    enum class DrillPhase { Prepare, Listen, Reply, Paused, Done };
+    DrillPhase drillPhase = DrillPhase::Prepare;
+    drill::Plan lesson;
+    static constexpr float drillRates[] = {0.55f, 0.70f, 0.85f, 1.f};
+    int drillRate = 1, drillStep = 0, drillSeg = -1, soloWord = -1, drillEnd = 0, drillWaitMs = 0;
+    Clock::time_point drillUntil;
+    bool shortParts = false, relaxedDrill = false, drillLoop = false;
     bool stopAtEnd = true;
     Clock::time_point seekGrace;
     double seekTarget = 0;
@@ -941,7 +950,8 @@ struct App {
         if (mpv.seeking() || Clock::now() + std::chrono::milliseconds(240) < seekGrace) return false;
         // 짧은 대사는 300 ms가 되기 전에 끝난다. 이동 전 프레임만 걸러 낸다.
         if (Clock::now() < seekGrace && (t < seekTarget - 0.1 || t > seekTarget + 0.55)) return false;
-        const int end = mode == Mode::Preview ? draftSpan.endMs : spanOf(current).endMs;
+        const int end = mode == Mode::Drill ? drillEnd :
+                        mode == Mode::Preview ? draftSpan.endMs : spanOf(current).endMs;
         return t >= end / 1000.0 || mpv.atEnd();
     }
 
@@ -1039,6 +1049,10 @@ struct App {
         videoVolume = std::clamp(std::stoi(db.getSetting("audio.videoVolume", "100")), 0, 100);
         recVolume = std::clamp(std::stoi(db.getSetting("audio.recVolume", "100")), 0, 200);
         ttsSlow = db.getSetting("tts.slow", "0") == "1";
+        const std::string rate = db.getSetting("drill.rate","1");
+        drillRate = rate.size() == 1 && rate[0] >= '0' && rate[0] <= '3' ? rate[0] - '0' : 1;
+        shortParts = db.getSetting("drill.short","0") == "1";
+        relaxedDrill = db.getSetting("drill.relax","0") == "1";
         uiLang = langFromCode(db.getSetting("ui.lang", "en"));
         showPron = db.getSetting("ja.showPron", "1") == "1";
         showKo = db.getSetting("sub.showKo", "1") == "1";
@@ -1179,6 +1193,11 @@ struct App {
     }
 
     void stopAll() {
+        if (mode == Mode::Drill) {
+            tts.stop();
+            mpv.setSpeed(speed);
+            drillSeg = -1;
+        }
         wordQueue.clear();
         wordPlayer.stop();
         if (recorder.active()) recorder.stop();
@@ -1345,6 +1364,107 @@ struct App {
         mode = stopAtEnd ? Mode::Segment : Mode::Idle;
         scrollToCurrent = true;
     }
+
+    bool canDrill() const {
+        return loaded && video.lang == Lang::En && !video.segs.empty() && mpv.hasFile() &&
+               !recording() && !loader.busy && !quizHidden() && !session.active && editingSeg < 0;
+    }
+
+    void listenDrill(int step, int word = -1) {
+        if (mode != Mode::Drill || !lesson.steps()) return;
+        tts.stop();
+        drillStep = std::clamp(step, 0, lesson.steps()-1);
+        const auto& part = lesson.part(drillStep);
+        soloWord = word >= part.first && word < part.last ? word : -1;
+        int from = part.startMs;
+        drillEnd = part.endMs;
+        if (soloWord >= 0) {
+            // 약하게 붙는 자음과 단어 앞뒤의 연결까지 조금 남겨 둔다.
+            const auto& w = lesson.words[soloWord];
+            from = std::max(from, w.startMs-75);
+            drillEnd = std::min(drillEnd, w.endMs+85);
+        }
+        drillPhase = DrillPhase::Listen;
+        mpv.setSpeed(soloWord >= 0 ? lesson.slow : lesson.rate(drillStep));
+        seekTo(from / 1000.0);
+        mpv.setPaused(false);
+    }
+
+    void prepareDrill() {
+        const Span sp = spanOf(current);
+        const auto* ow = origAbs(current);
+        // 같은 구절의 반복 중에는 뒤늦게 들어온 인식 결과로 경계가 달라지지 않게 한다.
+        const int from = playStartMs(current);
+        const int end = mpv.duration() > 0 ? std::min(sp.endMs, (int)(1000 * mpv.duration())) : sp.endMs;
+        static const std::vector<Word> none;
+        lesson = drill::make(seg(current).text, from, end, ow ? ow->words : none, video.peaks, kPeakBinMs, shortParts);
+        if (!lesson.steps()) {
+            stopAll();
+            message = "이 구간에는 연습할 대사가 없습니다. G로 문장을 확인하세요.";
+            return;
+        }
+        lesson.slow = drillRates[drillRate];
+        listenDrill(0);
+    }
+
+    void startDrill(int idx) {
+        if (!canDrill() || !valid(idx) || (idx == quizSeg && !quizRevealed)) return;
+        stopAll();
+        tts.stop();
+        current = drillSeg = idx;
+        mode = Mode::Drill;
+        drillPhase = DrillPhase::Prepare;
+        drillStep = 0;
+        soloWord = -1;
+        drillLoop = false;
+        lesson = {};
+        scrollToCurrent = true;
+        drillUntil = Clock::now() + std::chrono::milliseconds(1800);
+        const auto* ow = origAbs(current);
+        if (ow || !sttCur().loaded() || scoring || video.audioPath.empty()) prepareDrill();
+    }
+
+    void pauseDrill() {
+        tts.stop();
+        mpv.setPaused(true);
+        drillPhase = DrillPhase::Paused;
+    }
+
+    void advanceDrill() {
+        if (drillStep + 1 < lesson.steps()) listenDrill(drillStep+1);
+        else {
+            pauseDrill();
+            drillPhase = DrillPhase::Done;
+            mpv.setSpeed(speed);
+        }
+    }
+
+    void toggleDrill() {
+        if (drillPhase == DrillPhase::Prepare) prepareDrill();
+        else if (drillPhase == DrillPhase::Done) listenDrill(0);
+        else if (drillPhase == DrillPhase::Paused) listenDrill(drillStep);
+        else pauseDrill();
+    }
+
+    void updateDrill(double t) {
+        if (!valid(current) || current != drillSeg || loader.busy || quizHidden() || !mpv.hasFile()) {
+            stopAll();
+            return;
+        }
+        if (drillPhase == DrillPhase::Prepare) {
+            if (origAbs(current) || Clock::now() >= drillUntil) prepareDrill();
+        } else if (drillPhase == DrillPhase::Listen && pastSegmentEnd(t)) {
+            mpv.setPaused(true);
+            if (soloWord >= 0) { drillPhase = DrillPhase::Paused; return; }
+            drillPhase = DrillPhase::Reply;
+            drillWaitMs = lesson.replyMs(drillStep, relaxedDrill);
+            drillUntil = Clock::now() + std::chrono::milliseconds(drillWaitMs);
+        } else if (drillPhase == DrillPhase::Reply && Clock::now() >= drillUntil) {
+            if (drillLoop) listenDrill(drillStep);
+            else advanceDrill();
+        }
+    }
+
 
     // 원본 듣기 없이 바로 녹음 → 내 녹음 재생 + 채점
     void startRecordOnly(int i) {
@@ -1533,6 +1653,9 @@ struct App {
         }
 
         switch (mode) {
+            case Mode::Drill:
+                updateDrill(t);
+                break;
             case Mode::Preview:
                 if (pastSegmentEnd(t)) stopAll();  // 미리 듣기는 진도나 복습 기록에 넣지 않는다
                 break;
@@ -2187,7 +2310,8 @@ struct App {
         // 자막 오버레이 (문장 학습 문제 중에는 정답이라 숨긴다. [원문 자막] 을 끄면 원문 · 발음은 숨기고 한국어 자막만 남긴다)
         if (valid(current) && !quizHidden()) {
             ImDrawList* dl = ImGui::GetWindowDrawList();
-            const std::string text = showText ? seg(current).text : std::string();
+            const bool partOnly = mode == Mode::Drill && lesson.steps() && drillPhase != DrillPhase::Done;
+            const std::string text = !showText ? "" : partOnly ? lesson.part(drillStep).text : seg(current).text;
             float wrap = avail.x * 0.9f;
             ImFont* font = ImGui::GetFont();
             float fsize = ImGui::GetFontSize() * 1.35f;
@@ -2195,7 +2319,11 @@ struct App {
             std::string pron;
             if (video.lang == Lang::Ja && showPron && showText) pron = readingFor(current).pronunciation;
             // 한국어 자막은 그 아래 한 줄 더
-            const std::string& ko = koFor(current);
+            // 한국어 자막은 현재 구절만 번역한 것처럼 보이지 않게 구분한다.
+            const auto& translation = koFor(current);
+            const bool partial = partOnly && lesson.parts.size() > 1 && drillStep < (int)lesson.parts.size();
+            const std::string label = partial && !translation.empty() ? "전체 뜻  " + translation : "";
+            const std::string& ko = label.empty() ? translation : label;
             if (!text.empty() || !pron.empty() || !ko.empty()) {
                 const float psize = ImGui::GetFontSize() * 1.05f;
                 ImVec2 ts = text.empty() ? ImVec2(0, 0) : font->CalcTextSizeA(fsize, FLT_MAX, wrap, text.c_str());
@@ -3660,7 +3788,153 @@ struct App {
         ImGui::EndPopup();
     }
 
+    void drawDrill(ImVec2 size) {
+        ImGui::BeginChild("drill", size, ImGuiChildFlags_Borders);
+        const ImVec4 mint(0.41f,0.94f,0.80f,1), gold(1,0.80f,0.38f,1);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(mint, "발음 연습");
+        nextControl(116);
+        if (ImGui::Button("나가기  Esc")) { stopAll(); ImGui::EndChild(); return; }
+        nextControl(126);
+        bool visible = showText;
+        if (ImGui::Checkbox("원문 H", &visible)) setShowText(visible);
+        if (!video.ko.empty()) {
+            nextControl(100);
+            bool ko = showKo;
+            if (ImGui::Checkbox("한국어 K", &ko)) setShowKo(ko);
+        }
+        if (drillPhase == DrillPhase::Prepare || !lesson.steps()) {
+            ImGui::Separator();
+            ImGui::Text("배우의 목소리에서 단어 위치를 찾는 중입니다.");
+            if (ImGui::Button("바로 시작")) prepareDrill();
+            ImGui::EndChild();
+            return;
+        }
+        const int partCount = (int)lesson.parts.size();
+        const bool done = drillPhase == DrillPhase::Done;
+        const bool paused = drillPhase == DrillPhase::Paused;
+        const bool replying = drillPhase == DrillPhase::Reply;
+        const bool listening = drillPhase == DrillPhase::Listen;
+        const bool full = partCount == 1 || drillStep >= partCount;
+        const auto& part = lesson.part(drillStep);
+        const int now = (int)(mpv.timePos()*1000);
+        const int left = std::max(0, (int)std::chrono::duration_cast<std::chrono::milliseconds>(drillUntil-Clock::now()).count());
+        nextControl(216);
+        ImGui::TextDisabled("녹음 안 함  ·  %s", lesson.matched == (int)lesson.words.size() ? "단어 시각 적용" : "일부 시각 추정");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("인식된 단어 위치와 파형을 이용합니다. 구절이 어긋나면 G로 문장을 조정하세요.");
+        ImGui::Separator();
+        ImGui::TextColored(replying ? gold : mint, "%s", done ? "연습 완료" : paused ? "쉬는 중" :
+                           replying ? "직접 말해 보세요" : soloWord >= 0 ? "한 단어 듣기" : "배우의 대사를 들어 보세요");
+        if (replying) { ImGui::SameLine(); ImGui::TextColored(gold,"%.1f초",left/1000.f); }
+        nextControl(228);
+        ImGui::TextDisabled("%s   ·   %.2fx   ·   %d / %d 단계", full ? "문장 전체" : "짧은 구절",
+                            soloWord >= 0 ? lesson.slow : lesson.rate(drillStep), drillStep+1, lesson.steps());
+        float progress = done ? 1.f : 0.f;
+        if (listening) {
+            int start = (int)(seekTarget*1000);
+            progress = std::clamp((now-start) / (float)std::max(1,drillEnd-start), 0.f, 1.f);
+        } else if (replying) progress = std::clamp((float)left/drillWaitMs,0.f,1.f);
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, replying ? gold : mint);
+        ImGui::ProgressBar(progress, ImVec2(-1,5*uiScale), "");
+        ImGui::PopStyleColor();
+
+        // 단어를 누르면 실제 배우가 해당 부분을 발음한 구간만 한 번 듣는다.
+        if (!textHidden()) {
+            ImGui::PushFont(nullptr, 23*uiScale);
+            for (int i = part.first; i < part.last; ++i) {
+                const Word& w = lesson.words[i];
+                ImGui::PushID(i);
+                if (i > part.first) nextControl((ImGui::CalcTextSize(w.text.c_str()).x + 2*ImGui::GetStyle().FramePadding.x)/uiScale);
+                const bool highlight = soloWord >= 0 ? i == soloWord : listening && now >= w.startMs && now < w.endMs;
+                if (highlight) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.07f,0.47f,0.43f,1));
+                if (ImGui::Button((w.text+"###sound").c_str())) listenDrill(drillStep, i);
+                if (highlight) ImGui::PopStyleColor();
+                ImGui::PopID();
+            }
+            ImGui::PopFont();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", !part.hint.empty() ? part.hint.c_str() :
+                               "어려운 단어를 누르면 배우가 그 단어를 말하는 부분만 들을 수 있어요.");
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::TextDisabled("원문을 숨겼습니다. H로 다시 볼 수 있습니다.");
+        }
+        if (primaryButton(done ? "처음부터" : paused ? "다시 시작" : "잠시 멈춤")) toggleDrill();
+        nextControl(80);
+        if (ImGui::Button("다시  R")) listenDrill(drillStep);
+        nextControl(84);
+        ImGui::BeginDisabled(drillStep == 0);
+        if (ImGui::Button("이전 단계")) listenDrill(drillStep-1);
+        ImGui::EndDisabled();
+        nextControl(100);
+        ImGui::BeginDisabled(done);
+        if (ImGui::Button(drillStep+1 == lesson.steps() ? "마치기" : "다음 단계")) advanceDrill();
+        ImGui::EndDisabled();
+        if (tts.hasVoice(Lang::En) && !textHidden()) {
+            nextControl(121);
+            if (ImGui::Button("또박또박 듣기")) {
+                pauseDrill();
+                tts.speak(soloWord >= 0 ? lesson.words[soloWord].text : lesson.part(drillStep).text, -4, Lang::En);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("시스템 영어 음성으로 천천히 읽습니다. 다시 R을 누르면 배우의 원음으로 돌아갑니다.");
+        }
+        nextControl(146);
+        if (ImGui::Button("문장 녹음 연습  E")) { startEcho(current); ImGui::EndChild(); return; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("전체 문장을 듣고 마이크로 녹음합니다. 음성 모델이 있으면 자동 채점합니다.");
+        ImGui::SetNextItemWidth(92*uiScale);
+        if (ImGui::Combo("시작 속도", &drillRate, "0.55x\0" "0.70x\0" "0.85x\0" "1.00x\0")) {
+            db.setSetting("drill.rate", std::to_string(drillRate));
+            lesson.slow = drillRates[drillRate];
+            listenDrill(std::min(drillStep, partCount-1));
+        }
+        nextControl(103);
+        if (ImGui::Checkbox("더 짧게", &shortParts)) {
+            db.setSetting("drill.short",shortParts ? "1":"0");
+            prepareDrill();
+            ImGui::EndChild();
+            return;
+        }
+        nextControl(135);
+        if (ImGui::Checkbox("말할 시간 늘리기", &relaxedDrill)) {
+            db.setSetting("drill.relax",relaxedDrill ? "1":"0");
+            if (replying && drillPhase == DrillPhase::Reply) {
+                drillWaitMs = lesson.replyMs(drillStep,relaxedDrill);
+                drillUntil = Clock::now()+std::chrono::milliseconds(drillWaitMs);
+            }
+        }
+        nextControl(140);
+        if (ImGui::Checkbox("이 단계 반복", &drillLoop) && drillLoop && done) listenDrill(drillStep);
+        ImGui::Separator();
+        ImGui::TextDisabled("구절 선택");
+        for (int i=0; i<partCount; ++i) {
+            nextControl(39);
+            ImGui::PushID(i);
+            const std::string id = std::to_string(i+1)+"###part";
+            const bool jump = i==drillStep ? primaryButton(id.c_str(),34) : ImGui::Button(id.c_str(),ImVec2(34*uiScale,0));
+            if (jump) listenDrill(i);
+            if (ImGui::IsItemHovered() && !textHidden()) ImGui::SetTooltip("%s",lesson.parts[i].text.c_str());
+            ImGui::PopID();
+        }
+        if (lesson.steps() > partCount) {
+            nextControl(92);
+            if (ImGui::Button("문장 전체")) listenDrill(partCount);
+            nextControl(90);
+            if (ImGui::Button("원속도")) listenDrill(lesson.steps()-1);
+        }
+        nextControl(100);
+        ImGui::BeginDisabled(!valid(current+1));
+        if (ImGui::Button("다음 문장")) startDrill(current+1);
+        ImGui::EndDisabled();
+        if (ImGui::GetContentRegionAvail().y >= ImGui::GetTextLineHeightWithSpacing()) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Space  멈춤·다시 시작     ← →  단계 이동     G  문장 구간 조정");
+        }
+        ImGui::EndChild();
+    }
+
+
     void drawControls(ImVec2 size) {
+        if (mode == Mode::Drill) { drawDrill(size); return; }
         ImGui::BeginChild("controls", size, ImGuiChildFlags_Borders);
         const bool can = loaded && mpv.hasFile();
 
@@ -3742,6 +4016,14 @@ struct App {
             nextControl(100);
             ImGui::TextDisabled("%s", speechDetected ? "음성 감지됨" : "음성 대기");
         } else {
+            if (video.lang == Lang::En) {
+                ImGui::BeginDisabled(!canDrill());
+                if (primaryButton("발음 연습  F")) startDrill(std::max(0,current));
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("짧게 나눠 듣고 멈춘 동안 따라 하세요. 마지막에는 한 문장을 원속도까지 연습합니다. 녹음은 하지 않습니다.");
+                nextControl(87);
+            }
             if (primaryButton("쉐도잉  S")) startShadow(std::max(0, current));
             nextControl(105);
             if (ImGui::Button("따라말하기  E")) startEcho(std::max(0, current));
@@ -3916,6 +4198,23 @@ struct App {
             return;
         }
         if (io.KeyCtrl || io.KeyAlt || io.KeySuper) return;
+        if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+            if (mode == Mode::Drill) stopAll();
+            else if (canDrill()) startDrill(std::max(0,current));
+            return;
+        }
+        if (mode == Mode::Drill) {
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) stopAll();
+            else if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) toggleDrill();
+            else if (ImGui::IsKeyPressed(ImGuiKey_R, false)) listenDrill(drillStep);
+            else if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) listenDrill(drillStep-1);
+            else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) listenDrill(drillStep+1);
+            else if (ImGui::IsKeyPressed(ImGuiKey_E, false)) startEcho(current);
+            else if (ImGui::IsKeyPressed(ImGuiKey_H, false)) setShowText(!showText);
+            else if (ImGui::IsKeyPressed(ImGuiKey_K, false) && !video.ko.empty()) setShowKo(!showKo);
+            else if (ImGui::IsKeyPressed(ImGuiKey_G, false) && canEditSpan()) beginSpanEdit();
+            return;
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_G, false) && canEditSpan()) { beginSpanEdit(); return; }
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
             if (recording()) manualStop = true;
@@ -3944,6 +4243,12 @@ struct App {
         if (cmd == "load") { std::string rest; std::getline(ss, rest); snprintf(urlBuf, sizeof urlBuf, "%s", (arg + rest).c_str()); requestLoad(arg + rest); }
         else if (cmd == "wait") scriptWaitUntil = Clock::now() + std::chrono::milliseconds((int)(std::stod(arg) * 1000));
         else if (cmd == "play") playSegment(std::stoi(arg), loopsSetting);
+        else if (cmd == "drill") startDrill(std::stoi(arg));
+        else if (cmd == "drill_dump" && mode == Mode::Drill) {
+            fprintf(stderr,"[drill] phase=%d step=%d/%d parts=%d matched=%d rate=%.2f end=%d count=%d\n",
+                    (int)drillPhase, drillStep+1, lesson.steps(), (int)lesson.parts.size(), lesson.matched,
+                    lesson.rate(drillStep), drillEnd, db.totalPractices());
+        }
         else if (cmd == "echo") startEcho(std::stoi(arg));
         else if (cmd == "record") startRecordOnly(std::max(0, current));
         else if (cmd == "stop") stopAll();
@@ -4101,7 +4406,8 @@ struct App {
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float rightW = showList ? std::min(avail.x * 0.40f, std::clamp(avail.x * 0.335f, 335.0f * uiScale, 540.0f * uiScale)) : 0;
             const float leftW = showList ? avail.x - rightW - gap : avail.x;
-            const float extra = (showDictation ? 34.f : 0.f) + (haveScore && scoreSeg == current ? 82.f : 0.f);
+            const float extra = mode == Mode::Drill ? 36.f :
+                                (showDictation ? 34.f : 0.f) + (haveScore && scoreSeg == current ? 82.f : 0.f);
             const float bottomH = std::min(avail.y * 0.55f, (286.f + extra) * uiScale);
             ImGui::BeginGroup();
             drawVideoPanel(ImVec2(leftW, std::max(1.f, avail.y - bottomH - ImGui::GetStyle().ItemSpacing.y)));

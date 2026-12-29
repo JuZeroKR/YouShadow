@@ -20,6 +20,15 @@ Paste a link and it downloads the video with English subtitles, splits them into
 
 ![Japanese mode](docs/japanese.png)
 
+## Practising fast English dialogue
+
+1. Select an English line and press **F**. By default, you hear short phrases at **0.70×**. Repeat each phrase as the yellow bar counts down. Finish by repeating the full sentence at **0.85×** and **normal speed**.
+2. Click a word to hear that part of the original audio. If an English system voice is installed, [또박또박 듣기] reads the selection slowly for comparison. Press **R** to play the current step again.
+3. Try shorter phrases [더 짧게], extra speaking time [말할 시간 늘리기] or a starting speed as low as 0.55×. [이 단계 반복] repeats the listening and speaking turns together. **Space** pauses or restarts a step. **← →** move between steps.
+4. Press **H** to hide the transcript and try again. **F** or **Esc** exits. This exercise leaves the microphone off and adds no attempts or scores to your history. Press **E** to switch to recording the whole sentence in repeat-after-me mode.
+
+The app uses word timings from local speech recognition when available. With missing or unmatched words, it estimates boundaries from the caption and waveform, so you may hear neighbouring sounds. **G** adjusts the sentence boundaries. Korean translations cover the entire sentence. The Korean tips illustrate possible sound changes in connected speech. Actual pronunciation varies by speaker.
+
 ## Features
 
 - **Load a video**: YouTube URL → yt-dlp downloads a 720p video and English subtitles (json3). If there are no subtitles, or YouTube blocks the subtitle request, a transcript is generated with whisper.cpp
@@ -168,6 +177,7 @@ When run from the repo root (dev mode) it uses `data/` and `models/`; otherwise 
 |---|---|
 | Space | play / pause; while recording, stop the recording |
 | Ctrl+F | search visible captions and use Enter to play the first match |
+| F | start or exit English pronunciation practice, from slow phrases to the full sentence at normal speed |
 | G | adjust timing and correct English captions. Space previews when the text field is inactive |
 | ← / → | previous / next sentence |
 | R | replay current sentence |
@@ -213,6 +223,7 @@ src/
   subtitle.cpp    SMI / SRT / VTT subtitle files → word list (encoding detection, English class selection)
   local.cpp       local video registration (ID, subtitle lookup, embedded-track extraction, audio extraction)
   stt.cpp         whisper.cpp wrapper (word timestamps / text)
+  drill.cpp       phrase boundaries, word timings, connected speech tips and speed progression for English drills
   scoring.cpp     edit-distance alignment of original vs recognized text, accuracy
   prosody.cpp     intonation · rhythm · stress: F0 extraction, semitone normalization, DTW alignment, per-word duration/loudness comparison
   audio.cpp       miniaudio record/playback, waveform peaks, resampling

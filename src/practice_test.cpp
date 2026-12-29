@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "db.h"
+#include "drill.h"
 #include "scoring.h"
 #include "subtitle.h"
 #include "transcript.h"
@@ -87,6 +88,47 @@ void testRecordProtection() {
     check(!db.hasRecords("practiced~v3"), "separate split has independent history");
 }
 
+void testDrill() {
+    const std::vector<Word> audio = {
+        {"Could",100,260}, {"you",260,480}, {"help",500,880}, {"me",880,1040},
+        {"find",1450,1610}, {"my",1610,1780}, {"keys?",1780,2150}
+    };
+    auto p = drill::make("Could you help me find my keys?", 75, 2250, audio, {}, 10);
+    check(p.matched == 7 && p.parts.size() == 2 && p.parts[0].text == "Could you help me" &&
+          p.parts[1].text == "find my keys?", "drill respects speech pause");
+    check(!p.parts.empty() && !p.parts[0].hint.empty() && p.parts.front().startMs==75 &&
+          p.parts.back().endMs==2250, "drill preserves connected speech and manual range");
+    check(p.steps()==4 && p.part(2).text==p.whole.text && std::fabs(p.rate(0)-0.7f)<0.001f &&
+          std::fabs(p.rate(2)-0.85f)<0.001f && p.rate(3)==1.f, "drill progresses to normal speed");
+    check(p.replyMs(0,false) >= 1900 && p.replyMs(0,true)>p.replyMs(0,false), "drill speaking time");
+    p.slow = 1.f;
+    check(p.steps()==3 && p.rate(2)==1.f, "drill does not repeat duplicate full speed rounds");
+    const auto shortOne = drill::make("Wait!",301,500,{}, {}, 10);
+    check(shortOne.parts.size()==1 && shortOne.steps()==3 && shortOne.part(0).endMs==500, "drill single word");
+    check(!drill::make("",0,1200,{}, {}, 10).steps() && !drill::make("No.",330,200,{}, {}, 10).steps(), "drill empty input");
+    const auto fallback = drill::make("Did you hear what they said about this?",300,3100,{}, {}, 10,true);
+    std::string result;
+    int last = 300;
+    bool ok = fallback.matched == 0 && fallback.parts.size() >= 3;
+    for (const auto& part : fallback.parts) {
+        if (!result.empty()) result += " ";
+        result += part.text;
+        ok = ok && part.last>part.first && part.last-part.first <=3 && part.startMs>=300 && part.endMs<=3100;
+    }
+    for (const auto& word : fallback.words) {
+        ok = ok && word.startMs==last && word.endMs>last;
+        last=word.endMs;
+    }
+    check(ok && result==fallback.whole.text && last==3100, "drill fallback keeps all words in order");
+    const auto corrected = drill::make("Could you wait?",200,820,audio,{},10);
+    check(corrected.matched==2 && corrected.whole.text=="Could you wait?" &&
+          corrected.words.back().endMs==820, "drill respects corrected caption with partial alignment");
+    std::vector<float> peaks(400,0.5f);
+    for (int k=2*92;k<2*97;++k) peaks[k]=0;
+    const auto quiet = drill::make("Red hat",0,2000,{},peaks,10);
+    check(quiet.words[0].endMs>=930 && quiet.words[0].endMs<=950, "drill seeks a quiet edge");
+}
+
 void testScoring() {
     auto exact = [](const std::string& a, const std::string& b) {
         const auto r = scoreTranscript(a, b);
@@ -124,6 +166,7 @@ int main() {
     testSegments();
     testRecordProtection();
     testScoring();
+    testDrill();
     std::printf("practice_test: %d failure(s)\n", failures);
     return failures;
 }

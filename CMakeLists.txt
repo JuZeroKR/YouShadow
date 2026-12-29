@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(YouShadow VERSION 0.8.1 LANGUAGES C CXX)
+project(YouShadow VERSION 0.9.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -68,6 +68,7 @@ add_library(ys_core STATIC
     src/db.cpp
     src/stt.cpp
     src/scoring.cpp
+    src/drill.cpp
     src/http.cpp
     src/secret.cpp
     src/llm.cpp

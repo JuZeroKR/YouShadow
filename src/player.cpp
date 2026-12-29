@@ -62,6 +62,7 @@ bool MpvPlayer::init(ProcAddressFn getProcAddress, std::string* error) {
     mpv_set_option_string(mpv_, "keep-open", "yes");
     mpv_set_option_string(mpv_, "pause", "yes");
     mpv_set_option_string(mpv_, "hr-seek", "yes");
+    mpv_set_option_string(mpv_, "audio-pitch-correction", "yes");
     mpv_set_option_string(mpv_, "terminal", "no");
     mpv_set_option_string(mpv_, "ytdl", "no");
     mpv_set_option_string(mpv_, "sub", "no");  // 자막은 우리가 직접 그린다
